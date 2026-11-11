@@ -1,8 +1,12 @@
 """Tools for files on the system, and for uploading and downloading them."""
 
+import os
 import pathlib
 import posixpath
 import re
+import tarfile
+import tempfile
+import uuid
 from typing import Annotated
 
 from fastmcp.exceptions import ToolError
@@ -306,3 +310,104 @@ class FirecrestFilesystemToolsMixin:
             account=account,
             blocking=blocking,
         )
+
+    @tool()
+    def pull(
+        self,
+        system_name: SystemName,
+        source_path: Annotated[
+            str | RemotePath, "Remote path to download, creates a temp file so write access required"
+        ],
+        target_path: Annotated[
+            str | pathlib.Path, "The local path to save the directory to (can be relative)"
+        ],
+        account: Account = None,
+    ) -> str | None:
+        """Download a directory from the remote system"""
+        check_local_paths(target_path)
+        account = load_cluster().check_transfer(account, source_path)
+
+        arch_remote = posixpath.join(source_path, f".fc_pull_{uuid.uuid4()}.tar.gz")
+        arch_local = posixpath.join(target_path, f".fc_pull_{uuid.uuid4()}.tar.gz")
+
+        try:
+            self.client.compress(system_name=system_name, source_path=source_path, target_path=arch_remote, dereference=False, compression="gzip", account=account, blocking=True)
+            self.client.download(system_name=system_name, source_path=arch_remote, target_path=arch_local, account=account, blocking=True)
+        finally:
+            self.client.rm(system_name=system_name, path=str(arch_remote), account=account)
+
+        try:
+            with tarfile.open(arch_local) as tar:
+                tar.extractall(target_path, filter="data")
+        finally:
+            os.remove(arch_local)
+        return os.listdir(target_path)
+
+    @tool()
+    def push(
+        self,
+        system_name: SystemName,
+        source_path: Annotated[
+            str | pathlib.Path, "Local dir to upload"
+        ],
+        target_path: Annotated[
+            str | RemotePath, "Remote path to upload to, write access for temp archive required"
+        ],
+        account: Account = None,
+    ) -> list[str]:
+        """Upload the contents of a local directory into a remote directory, which is
+        created if it doesn't exist. Only regular files and directories are uploaded:
+        symbolic links and special files are left out, and a protected local path in
+        the directory stops the upload. Returns the uploaded paths, relative to
+        target_path.
+        """
+        check_local_paths(source_path)
+        account = load_cluster().check_transfer(account, target_path)
+
+        root = pathlib.Path(source_path).resolve()
+        if not root.is_dir():
+            raise ToolError(f"Local path {str(source_path)!r} is not a directory.")
+        added = []
+
+        def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            # Links are dropped rather than followed.
+            if not (info.isfile() or info.isdir()):
+                return None
+            # source_path being allowed doesn't make everything in it allowed: it
+            # may contain a protected path, such as .git or the token file.
+            check_local_paths(root / info.name)
+            added.append(info.name)
+            return info
+
+        name = f".fc_push_{uuid.uuid4()}.tar.gz"
+        arch_remote = posixpath.join(target_path, name)
+        with tempfile.TemporaryDirectory() as tmp:
+            arch_local = pathlib.Path(tmp, name)
+            
+            with tarfile.open(arch_local, "w:gz") as tar:
+                for child in sorted(root.iterdir()):
+                    tar.add(child, arcname=child.name, filter=keep)
+
+            self.client.mkdir(system_name, path=target_path, create_parents=True)
+            self.client.upload(
+                system_name,
+                local_file=arch_local,
+                directory=target_path,
+                filename=name,
+                account=account,
+                blocking=True,
+            )
+        # Removing a missing archive would fail and hide the upload's error, so the
+        # archive is removed only once it has been uploaded.
+        try:
+            self.client.extract(
+                system_name,
+                source_path=arch_remote,
+                target_path=target_path,
+                compression="gzip",
+                account=account,
+                blocking=True,
+            )
+        finally:
+            self.client.rm(system_name, path=arch_remote, account=account)
+        return added

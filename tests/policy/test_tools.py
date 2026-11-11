@@ -3,6 +3,10 @@ the behaviour of submit, read_file and chgrp.
 """
 
 import inspect
+import io
+import os
+import tarfile
+from pathlib import Path
 from unittest.mock import create_autospec
 
 import pytest
@@ -38,14 +42,28 @@ TOOL_CALLS = [
     ("download", ["source_path"], ["target_path"], {}),
     ("submit", ["working_dir", "script_remote_path"], [], {}),
     ("submit", ["working_dir"], ["script_local_path"], {}),
+    # pull extracts into a directory, so its allowed target is "data" (a directory),
+    # not ALLOWED_LOCAL (a file).
+    ("pull", ["source_path"], ["target_path"], {"target_path": "data"}),
+    # Likewise push uploads a directory.
+    ("push", ["target_path"], ["source_path"], {"source_path": "data"}),
 ]
 
 # Tools with an account argument, which defaults to default_account.
 ACCOUNT_TOOLS = [
     (name, remote, local, other)
     for name, remote, local, other in TOOL_CALLS
-    if name in {"mv", "compress", "extract", "cp", "rm", "upload", "download"}
+    if name
+    in {"mv", "compress", "extract", "cp", "rm", "upload", "download", "pull", "push"}
 ]
+
+# The client method a tool calls, where it differs from the tool's name.
+CLIENT_METHODS = {
+    "read_file": "view",
+    "chgrp": "chown",
+    "pull": "compress",
+    "push": "upload",
+}
 
 
 def tool_call(name, *args):
@@ -59,6 +77,29 @@ class Tools(FirecrestFilesystemToolsMixin, FirecrestComputeToolsMixin):
     def __init__(self):
         self.client = create_autospec(Firecrest, instance=True)
         self.client.view.return_value = "#!/bin/bash\n"
+        self.client.download.side_effect = fake_download({"d/f": "data"})
+
+
+def write_archive(path, files=None, entries=()):
+    """Write a gzipped tar archive with the given files (name: text) and raw
+    TarInfo entries."""
+    with tarfile.open(path, "w:gz") as tar:
+        for name, text in (files or {}).items():
+            info = tarfile.TarInfo(name)
+            info.size = len(text.encode())
+            tar.addfile(info, io.BytesIO(text.encode()))
+        for info in entries:
+            tar.addfile(info)
+
+
+def fake_download(files=None, entries=()):
+    """Return a side effect for the client's download that writes an archive to the
+    target path, as the archive of pull's remote directory would be downloaded."""
+
+    def download(*args, target_path, **kwargs):
+        write_archive(target_path, files, entries)
+
+    return download
 
 
 @pytest.fixture
@@ -82,9 +123,7 @@ def call(tools, name, remote_args, local_args, other_args, **overrides):
 
 def client_method(tools, name):
     """Return the client method a tool calls, which differs for some tools."""
-    return getattr(
-        tools.client, {"read_file": "view", "chgrp": "chown"}.get(name, name)
-    )
+    return getattr(tools.client, CLIENT_METHODS.get(name, name))
 
 
 def client_args(tools, method):
@@ -151,7 +190,7 @@ def test_tool_uses_default_account(tools, name, remote_args, local_args, other_a
     """A tool called without an account passes the default account as the client's
     account argument."""
     call(tools, name, remote_args, local_args, other_args)
-    assert client_args(tools, name)["account"] == "project_1"
+    assert client_args(tools, CLIENT_METHODS.get(name, name))["account"] == "project_1"
 
 
 def test_upload_filename_cannot_escape_directory(tools):
@@ -306,3 +345,180 @@ def test_chmod_mode_must_be_numeric(tools, mode):
     with pytest.raises(ToolError, match="is not a numeric mode"):
         tools.chmod("lumi", ALLOWED, mode)
     tools.client.chmod.assert_not_called()
+
+
+def test_pull_extracts_directory(tools):
+    """pull extracts the downloaded archive into the target directory, removes the
+    local archive and returns the target's contents."""
+    tools.client.download.side_effect = fake_download({"d/f": "data", "d/e/g": "g"})
+    assert tools.pull("lumi", ALLOWED, "data") == sorted(
+        p.name for p in Path("data").iterdir()
+    )
+    assert Path("data/d/f").read_text() == "data"
+    assert Path("data/d/e/g").read_text() == "g"
+    assert not list(Path("data").glob(".fc_pull_*"))
+
+
+def test_pull_archive_is_inside_source(tools):
+    """The remote archive is written inside the source directory, so the remote
+    path check covers it, and the same archive is downloaded and then removed."""
+    tools.pull("lumi", ALLOWED, "data")
+    archive = client_args(tools, "compress")["target_path"]
+    assert archive.startswith(f"{ALLOWED}/.fc_pull_")
+    assert archive.endswith(".tar.gz")
+    assert client_args(tools, "compress")["source_path"] == ALLOWED
+    assert client_args(tools, "download")["source_path"] == archive
+    assert client_args(tools, "rm")["path"] == archive
+
+
+def test_pull_archive_names_are_unique(tools):
+    """Each pull uses a new remote archive name, so pulls don't overwrite each
+    other's archives or an existing file."""
+    tools.pull("lumi", ALLOWED, "data")
+    first = client_args(tools, "compress")["target_path"]
+    tools.pull("lumi", ALLOWED, "data")
+    assert client_args(tools, "compress")["target_path"] != first
+
+
+@pytest.mark.parametrize("failing", ["compress", "download"])
+def test_pull_removes_remote_archive_on_failure(tools, failing):
+    """The remote archive is removed even if compressing or downloading fails, and
+    the error is not hidden."""
+    getattr(tools.client, failing).side_effect = RuntimeError("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        tools.pull("lumi", ALLOWED, "data")
+    tools.client.rm.assert_called_once()
+
+
+def unsafe_entries():
+    escape = tarfile.TarInfo("../escape")
+    link = tarfile.TarInfo("link")
+    link.type = tarfile.SYMTYPE
+    link.linkname = "/etc/passwd"
+    up_link = tarfile.TarInfo("up")
+    up_link.type = tarfile.SYMTYPE
+    up_link.linkname = "../.."
+    return {"escape": escape, "link": link, "up": up_link}
+
+
+@pytest.mark.parametrize("entry", unsafe_entries().keys())
+def test_pull_rejects_unsafe_archive(tools, entry):
+    """An archive entry that would be written or point outside the target directory
+    stops the extraction, and the local archive is still removed."""
+    tools.client.download.side_effect = fake_download(entries=[unsafe_entries()[entry]])
+    with pytest.raises(tarfile.FilterError):
+        tools.pull("lumi", ALLOWED, "data")
+    assert not Path("escape").exists()
+    assert not list(Path("data").glob(".fc_pull_*"))
+
+
+def test_pull_keeps_absolute_entries_inside_target(tools):
+    """An absolute entry name is extracted below the target directory, not at its
+    absolute path."""
+    tools.client.download.side_effect = fake_download({"/tmp/absolute": "x"})
+    tools.pull("lumi", ALLOWED, "data")
+    assert Path("data/tmp/absolute").read_text() == "x"
+
+
+@pytest.fixture
+def uploaded(tools):
+    """Record the member names of each archive that push uploads, and the archive's
+    local path, before the archive is removed."""
+    archives = []
+
+    def upload(*args, local_file, **kwargs):
+        with tarfile.open(local_file) as tar:
+            archives.append((local_file, sorted(tar.getnames())))
+
+    tools.client.upload.side_effect = upload
+    return archives
+
+
+def test_push_uploads_directory_contents(tools, uploaded):
+    """push uploads the directory's files and subdirectories, named relative to it,
+    returns their names and removes the local archive."""
+    Path("data/src/sub").mkdir(parents=True)
+    Path("data/src/a").write_text("a")
+    Path("data/src/sub/b").write_text("b")
+    assert sorted(tools.push("lumi", "data/src", ALLOWED)) == ["a", "sub", "sub/b"]
+    [(archive, names)] = uploaded
+    assert names == ["a", "sub", "sub/b"]
+    assert not Path(archive).exists()
+
+
+def test_push_remote_calls(tools, uploaded):
+    """The target directory is created, and the archive is uploaded into it,
+    extracted there and then removed."""
+    Path("data/src").mkdir()
+    tools.push("lumi", "data/src", ALLOWED)
+    assert [c[0] for c in tools.client.method_calls] == [
+        "mkdir",
+        "upload",
+        "extract",
+        "rm",
+    ]
+    assert client_args(tools, "mkdir")["path"] == ALLOWED
+    assert client_args(tools, "mkdir")["create_parents"]
+    upload = client_args(tools, "upload")
+    assert upload["directory"] == ALLOWED
+    assert upload["filename"].startswith(".fc_push_")
+    archive = f"{ALLOWED}/{upload['filename']}"
+    assert client_args(tools, "extract")["source_path"] == archive
+    assert client_args(tools, "extract")["target_path"] == ALLOWED
+    assert client_args(tools, "rm")["path"] == archive
+
+
+def test_push_leaves_out_links_and_special_files(tools, uploaded):
+    """Symbolic links are left out, not followed, and so are special files."""
+    Path("data/src/dir").mkdir(parents=True)
+    Path("data/src/f").write_text("f")
+    Path("data/src/file_link").symlink_to("/etc/passwd")
+    Path("data/src/dir_link").symlink_to("..", target_is_directory=True)
+    os.mkfifo("data/src/fifo")
+    assert sorted(tools.push("lumi", "data/src", ALLOWED)) == ["dir", "f"]
+    assert uploaded[0][1] == ["dir", "f"]
+
+
+@pytest.mark.parametrize("protected", [".git/config", ".claude", "token"])
+def test_push_stops_at_protected_path(config, monkeypatch, protected):
+    """A protected local path or the token file inside the source directory stops
+    push before it calls the client."""
+    config(
+        'local_paths = ["."]\n[lumi]\nremote_paths = ["/scratch/project_1"]\n'
+        'accounts = ["project_1"]\ndefault_account = "project_1"\n'
+    )
+    monkeypatch.setenv("FIRECREST_TOKEN_PATH", str(Path("token").resolve()))
+    Path("f").write_text("f")
+    Path(protected).parent.mkdir(exist_ok=True)
+    Path(protected).write_text("x")
+    tools = Tools()
+    with pytest.raises(ToolError, match="is protected"):
+        tools.push("lumi", ".", ALLOWED)
+    assert not tools.client.method_calls
+
+
+def test_push_source_must_be_directory(tools):
+    """A source that isn't a directory stops push before it calls the client."""
+    with pytest.raises(ToolError, match="is not a directory"):
+        tools.push("lumi", ALLOWED_LOCAL, ALLOWED)
+    assert not tools.client.method_calls
+
+
+def test_push_keeps_archive_if_upload_fails(tools):
+    """If the upload fails, there is no remote archive to remove, so the upload's
+    error is raised as it is."""
+    Path("data/src").mkdir()
+    tools.client.upload.side_effect = RuntimeError("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        tools.push("lumi", "data/src", ALLOWED)
+    tools.client.rm.assert_not_called()
+
+
+def test_push_removes_remote_archive_if_extract_fails(tools, uploaded):
+    """If the extraction fails, the uploaded archive is still removed and the error
+    is not hidden."""
+    Path("data/src").mkdir()
+    tools.client.extract.side_effect = RuntimeError("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        tools.push("lumi", "data/src", ALLOWED)
+    tools.client.rm.assert_called_once()
