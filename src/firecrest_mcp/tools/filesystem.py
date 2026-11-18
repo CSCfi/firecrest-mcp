@@ -13,7 +13,11 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import tool
 from firecrest.v2 import ExternalDownload, ExternalUpload, Firecrest
 
-from firecrest_mcp.policy import check_local_paths, load_cluster
+from firecrest_mcp.policy import (
+    check_local_paths,
+    load_cluster,
+    protected_local_paths,
+)
 from firecrest_mcp.tools.params import (
     Account,
     Blocking,
@@ -367,15 +371,18 @@ class FirecrestFilesystemToolsMixin:
         root = pathlib.Path(source_path).resolve()
         if not root.is_dir():
             raise ToolError(f"Local path {str(source_path)!r} is not a directory.")
+        protected = protected_local_paths()
         added = []
 
         def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
             # Links are dropped rather than followed.
             if not (info.isfile() or info.isdir()):
                 return None
-            # source_path being allowed doesn't make everything in it allowed: it
-            # may contain a protected path, such as .git or the token file.
-            check_local_paths(root / info.name)
+            # source_path is allowed, so only protected paths inside it, such as .git
+            # or the token file, are left to check.
+            local = root / info.name
+            if any(local.is_relative_to(p) for p in protected):
+                raise ToolError(f"Local path {str(local)!r} is protected.")
             added.append(info.name)
             return info
 
@@ -383,7 +390,7 @@ class FirecrestFilesystemToolsMixin:
         arch_remote = posixpath.join(target_path, name)
         with tempfile.TemporaryDirectory() as tmp:
             arch_local = pathlib.Path(tmp, name)
-            
+
             with tarfile.open(arch_local, "w:gz") as tar:
                 for child in sorted(root.iterdir()):
                     tar.add(child, arcname=child.name, filter=keep)
