@@ -1,15 +1,12 @@
 """Checks of tool arguments against the config file, .firecrest-mcp.toml."""
 
 import os
-import posixpath
 import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Self
 from urllib.parse import urlsplit
 
-import cachetools.func
 from fastmcp.exceptions import ToolError
-from firecrest.v2 import Firecrest
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -18,18 +15,26 @@ from pydantic import (
     model_validator,
 )
 
-from firecrest_mcp import sbatch
 from firecrest_mcp.auth import token_path
 
 # Resolved against the working directory of the server process.
 CONFIG_PATH = Path(".firecrest-mcp.toml")
 
-# Local paths that are never allowed, because writing them could change the server's
-# or the agent's own configuration or run code: relative to the working directory.
-PROTECTED_LOCAL_PATHS = (CONFIG_PATH, Path(".mcp.json"), Path(".claude"), Path(".git"))
 
-# Environment variables that could set job options outside the checks.
-PROTECTED_ENV_PREFIXES = ("SBATCH_", "SLURM_")
+def _protected_local_paths() -> list[Path]:
+    """Return the local paths that no tool may use, resolved."""
+    # A tool that writes to these files could change the server's or the agent's
+    # configuration or run code, and one that reads the token file could copy the
+    # token. Relative paths are relative to the working directory.
+    paths = [
+        CONFIG_PATH,
+        Path(".mcp.json"),
+        Path(".claude"),
+        Path(".git"),
+        token_path(),
+    ]
+    return [path.resolve() for path in paths]
+
 
 # Directories that a cluster has under two names, by cluster. Config entries and
 # checked paths are rewritten to the second name before they are compared, so
@@ -41,11 +46,11 @@ def _config_error(message: str) -> ToolError:
     return ToolError(f"Config file {CONFIG_PATH.absolute()}: {message}")
 
 
-def _not_allowed(what: str, value: str, key: str) -> ToolError:
-    return ToolError(f"{what} {value!r} is not in {key} in {CONFIG_PATH.absolute()}.")
+def _not_allowed(label: str, value: str, key: str) -> ToolError:
+    return ToolError(f"{label} {value!r} is not in {key} in {CONFIG_PATH.absolute()}.")
 
 
-def _default(option: str, value: str | None) -> str:
+def _require_default(option: str, value: str | None) -> str:
     if value is None:
         raise ToolError(
             f"No {option} given and default_{option} is not set in"
@@ -73,7 +78,12 @@ def cluster_name() -> str:
     the FIRECREST_URL hostname other than "api", e.g. "roihu" for
     https://api.roihu.csc.fi/v1."""
     url = os.getenv("FIRECREST_URL", "")
-    labels = [label for label in (urlsplit(url).hostname or "").split(".") if label]
+    hostname = urlsplit(url).hostname or ""
+    # Drop the empty labels of a missing hostname or of one like "a..b".
+    labels = []
+    for label in hostname.split("."):
+        if label:
+            labels.append(label)
     if labels and labels[0] == "api":
         labels.pop(0)
     if not labels:
@@ -81,18 +91,18 @@ def cluster_name() -> str:
     return labels[0]
 
 
-def _canonical(path: str, aliases: dict[str, str]) -> PurePosixPath:
+def _normalized_path(path: str, aliases: dict[str, str]) -> PurePosixPath:
     """Return a remote path with an aliased directory replaced by its main name.
     PurePosixPath drops "." components and repeated slashes, and is_relative_to
     compares whole components, so /projectx is not under /project."""
-    canonical = PurePosixPath(path)
+    normalized = PurePosixPath(path)
     for alias, target in aliases.items():
-        if canonical.is_relative_to(alias):
-            return PurePosixPath(target, canonical.relative_to(alias))
-    return canonical
+        if normalized.is_relative_to(alias):
+            return PurePosixPath(target, normalized.relative_to(alias))
+    return normalized
 
 
-class ClusterPolicy(BaseModel):
+class ClusterConfig(BaseModel):
     """What the tools may do on one cluster, from its table. It applies to all of the
     cluster's systems (e.g. Roihu's cpu and gpu), which share Slurm and file
     systems. A missing key allows nothing."""
@@ -109,9 +119,11 @@ class ClusterPolicy(BaseModel):
 
     @model_validator(mode="after")
     def _check_defaults(self) -> Self:
-        for option in ("account", "partition"):
-            default = getattr(self, f"default_{option}")
-            if default not in (None, *getattr(self, f"{option}s")):
+        for option, default, allowed in [
+            ("account", self.default_account, self.accounts),
+            ("partition", self.default_partition, self.partitions),
+        ]:
+            if default is not None and default not in allowed:
                 raise ValueError(f"default_{option} {default!r} is not in {option}s")
         return self
 
@@ -120,7 +132,7 @@ class ClusterPolicy(BaseModel):
         remote_paths or lies below one. ``None`` values are skipped so that optional
         parameters can be passed directly."""
         aliases = PATH_ALIASES.get(cluster_name(), {})
-        allowed = [_canonical(entry, aliases) for entry in self.remote_paths]
+        allowed = [_normalized_path(entry, aliases) for entry in self.remote_paths]
         for path in paths:
             if path is None:
                 continue
@@ -130,93 +142,55 @@ class ClusterPolicy(BaseModel):
                 raise ToolError(f"Remote path {e}.") from None
             # is_relative_to compares whole components, so /scratch/project_10 is
             # not under /scratch/project_1.
-            canonical = _canonical(path, aliases)
-            if not any(canonical.is_relative_to(entry) for entry in allowed):
+            normalized = _normalized_path(path, aliases)
+            if not any(normalized.is_relative_to(entry) for entry in allowed):
                 raise _not_allowed("Remote path", path, "remote_paths")
 
-    def account(self, account: str | None) -> str:
+    def checked_account(self, account: str | None) -> str:
         """Return the account to use: the given one if allowed, or default_account."""
         if account is None:
-            return _default("account", self.default_account)
+            return _require_default("account", self.default_account)
         if account not in self.accounts:
             raise _not_allowed("Account", account, "accounts")
         return account
 
-    def check_transfer(self, account: str | None, *paths: str) -> str:
+    def checked_transfer(self, account: str | None, *paths: str) -> str:
         """Check the remote paths of a tool that may run a transfer job, and return
         the account to use for the job."""
         self.check_remote_paths(*paths)
-        return self.account(account)
+        return self.checked_account(account)
 
     def check_group(self, group: str) -> None:
         if group not in self.groups:
             raise _not_allowed("Group", group, "groups")
 
-    def job_options(
+    def checked_job_options(
         self,
-        script: str,
-        working_dir: str | None,
-        env_vars: dict[str, str] | None,
         account: str | None,
         partition: str | None,
         reservation: str | None,
-    ) -> tuple[str | None, str | None]:
-        """Check a job's arguments and #SBATCH lines against the policy, and return
-        the account and partition to submit it with.
-
-        An argument overrides the script, as with sbatch. If only the script sets
-        the account, None is returned so that the script's account is used. If
-        neither sets it, default_account is returned. The partition works the same
-        way.
+    ) -> tuple[str, str]:
+        """Check a job's arguments against the config, and return the account and
+        partition to submit it with: the given ones, or default_account and
+        default_partition. They are always passed, so they override the script's
+        #SBATCH lines, which are not checked.
         """
-        try:
-            directives = sbatch.parse_directives(script)
-        except ValueError as e:
-            raise ToolError(f"Job script: {e}") from e
-
-        for key in env_vars or {}:
-            if key.upper().startswith(PROTECTED_ENV_PREFIXES):
-                raise ToolError(
-                    f"Environment variable {key!r} could change job options, so it is"
-                    " not allowed."
-                )
-
         # Partitions and reservations may be comma-separated lists. An empty
         # argument is checked too, as FirecREST or Slurm would replace it with
         # their own default.
         for option, argument, allowed in [
-            ("account", account, self.accounts),
             ("partition", partition, self.partitions),
             ("reservation", reservation, self.reservations),
         ]:
-            given = directives.get(option, []) + (
-                [] if argument is None else [argument]
-            )
-            for value in (v for values in given for v in values.split(",")):
+            if argument is None:
+                continue
+            for value in argument.split(","):
                 if value not in allowed:
                     raise _not_allowed(option.capitalize(), value, f"{option}s")
 
-        # sbatch resolves relative paths against the job's working directory, which
-        # the last --chdir sets.
-        base = working_dir
-        for option in ("chdir", "output", "error", "input"):
-            for value in directives.get(option, []):
-                if not value.startswith("/"):
-                    if not base:
-                        raise ToolError(
-                            f"Relative #SBATCH --{option} {value!r} needs a working"
-                            " directory."
-                        )
-                    value = posixpath.join(base, value)
-                self.check_remote_paths(value)
-                if option == "chdir":
-                    base = value
-
-        if account is None and "account" not in directives:
-            account = _default("account", self.default_account)
-        if partition is None and "partition" not in directives:
-            partition = _default("partition", self.default_partition)
-        return account, partition
+        if partition is None:
+            partition = _require_default("partition", self.default_partition)
+        return self.checked_account(account), partition
 
 
 def _read_config() -> dict:
@@ -237,40 +211,48 @@ def _read_config() -> dict:
     return data
 
 
-def load_cluster() -> ClusterPolicy:
-    """Return the policy for this server's cluster. Other clusters' tables are not
+def load_cluster_config() -> ClusterConfig:
+    """Return the config for this server's cluster. Other clusters' tables are not
     read."""
     data = _read_config()
     name = cluster_name()
     if name not in data:
         raise _config_error(f"there is no [{name}] table, so nothing is allowed.")
     try:
-        return ClusterPolicy.model_validate(data[name])
+        return ClusterConfig.model_validate(data[name])
     except ValidationError as e:
-        raise _config_error(
-            "; ".join(
-                f"{'.'.join(map(str, (name, *err['loc'])))}: {err['msg']}"
-                for err in e.errors()
-            )
-        ) from None
+        problems = []
+        for err in e.errors():
+            # loc is the path to the bad value inside the table, e.g.
+            # ("remote_paths", 0).
+            parts = [name]
+            for part in err["loc"]:
+                parts.append(str(part))
+            location = ".".join(parts)
+            problems.append(f"{location}: {err['msg']}")
+        raise _config_error("; ".join(problems)) from None
 
 
-def protected_local_paths() -> list[Path]:
-    """Return the resolved local paths that no tool may use: PROTECTED_LOCAL_PATHS
-    and the token file."""
-    return [p.resolve() for p in (*PROTECTED_LOCAL_PATHS, token_path())]
+def _local_path_entries() -> list[str]:
+    """Return the top-level local_paths as written in the config file."""
+    # Without local_paths, no local path is allowed.
+    entries = _read_config().get("local_paths", [])
+    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
+        raise _config_error("local_paths must be a list of strings.")
+    # Path("") is the working directory, so an empty entry would allow all of it.
+    if "" in entries:
+        raise _config_error("local_paths must not contain an empty string.")
+    return entries
 
 
 def check_local_paths(*paths: str | os.PathLike | None) -> None:
     """Raise a ToolError unless every given local path is one of the top-level
-    local_paths or lies below one. Relative entries and paths are relative to the
+    local_paths or lies below one. The paths from _protected_local_paths() are
+    refused even there. Relative entries and paths are relative to the
     working directory, and both are resolved, following symlinks, before they are
     compared. ``None`` values are skipped."""
-    entries = _read_config().get("local_paths", [])
-    if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
-        raise _config_error("local_paths must be a list of strings.")
-    allowed = [Path(entry).expanduser().resolve() for entry in entries]
-    protected = protected_local_paths()
+    allowed = [Path(entry).expanduser().resolve() for entry in _local_path_entries()]
+    protected = _protected_local_paths()
     for path in paths:
         if path is None:
             continue
@@ -281,20 +263,11 @@ def check_local_paths(*paths: str | os.PathLike | None) -> None:
             raise _not_allowed("Local path", str(path), "local_paths")
 
 
-@cachetools.func.ttl_cache(maxsize=2, ttl=60 * 3)
-def _user_name(client: Firecrest, system_name: str) -> str:
-    """Return the user's name on a system. It changes only if the token file is
-    replaced with another user's token, so it is cached for a few minutes."""
-    return client.userinfo(system_name)["user"]["name"]
-
-
-def own_jobs(
-    client: Firecrest, system_name: str, jobs: list, jobid: str | None = None
-) -> list:
-    """Return the jobs that belong to the user. FirecREST returns other users' jobs
-    when they are asked for by ID, so asking for another user's job is an error."""
-    user = _user_name(client, system_name)
-    own = [job for job in jobs if job.get("user") == user]
-    if jobid is not None and not own:
-        raise ToolError(f"Job {jobid} is not one of your jobs.")
-    return own
+def active_config() -> dict:
+    """Return the settings from .firecrest-mcp.toml that apply to this server:
+    local_paths and this cluster's table. A key that is missing from the file is shown
+    as [] or null and allows nothing. The file is read on every call."""
+    return {
+        "local_paths": _local_path_entries(),
+        cluster_name(): load_cluster_config().model_dump(),
+    }

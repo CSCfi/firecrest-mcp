@@ -1,15 +1,10 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in
-this repository.
-
 ## Commands
-
-Python ≥3.13, managed with `uv`.
 
 ```bash
 uv run pytest                                  # all tests
-uv run pytest tests/policy/test_tools.py       # one file
+uv run pytest tests/config/test_tools.py       # one file
 uv run pytest -k "symlink"                     # tests matching a name
 uv run ruff check                              # lint
 uv run ty check                                # type check
@@ -17,67 +12,70 @@ uv run ruff format                             # format
 uv run pre-commit run --all-files              # all pre-commit hooks
 ```
 
-The pre-commit hooks (`.pre-commit-config.yaml`) are local hooks that call `uv run`, so
-ruff and ty versions come from `uv.lock`. They check only; `ruff format` must be run
-by hand when the format hook fails.
+The pre-commit hooks only check, so run `uv run ruff format` by hand when the format
+hook fails.
 
-Running the server needs `FIRECREST_URL` (e.g. `https://api.lumi.csc.fi/v1`) and a
-token file at `~/.firecrest-token` (or `FIRECREST_TOKEN_PATH`) with mode 600.
-`.mcp.json` starts the checked-out code via `uv run firecrest-mcp` for LUMI and Roihu;
-Claude Code must be restarted to pick up code changes. `examples/` holds end-user
-client configs that use `uvx` against the `uv tool install .` copy, and a sample
-`firecrest-mcp.toml` that a test loads.
+Running the server needs `FIRECREST_URL` and a token file, as the README's Setup
+section says. `dev/mcp-stdio.json` and `dev/mcp-http.json` run the checked-out code.
+They pick up code changes only after a restart of Claude Code or of the HTTP servers.
 
 ## Architecture
 
 An MCP server (FastMCP) that wraps the `pyfirecrest` v2 client
 (`firecrest.v2.Firecrest`) to expose HPC file and Slurm operations on CSC systems.
+One server process serves one cluster, chosen by `FIRECREST_URL`.
 
-- **Tool registration** (`src/firecrest_mcp/server.py`): tools live as
-  `@tool()`-decorated methods on three mixins in `tools/` (`compute`, `filesystem`,
-  `status`), combined into `FirecrestClientWrapper`, which holds `self.client`. The
-  server then registers **every callable non-dunder attribute** of the wrapper as an
-  MCP tool, so any helper method added to a mixin becomes a tool too — keep helpers
-  out of the mixins (or make them module-level functions).
+- **Tool registration** (`server.py`): tools are `@tool()` methods on the mixins in
+  `tools/`, which `FirecrestClientWrapper` combines. `server.py` registers every public
+  `@tool()` method of the wrapper. It also registers `active_config()` from `config.py`
+  as the `config` tool, which doesn't call FirecREST.
+- **Tests through FastMCP**: most tool tests call the mixin methods directly, which
+  skips FastMCP's checks of the arguments, such as the patterns in `tools/params.py`,
+  and its conversion of the result. Use `call_through_mcp` in
+  `tests/config/test_tools.py` to test those.
 - **Client calls**: pass everything after `system_name` to `self.client` methods by
   keyword. pyfirecrest's untyped `_with_correlation_id` decorator hides their
   signatures from ty, so only the names catch a wrong argument. The tests' mock
   client is a `create_autospec(Firecrest)`, which rejects unknown names.
 - **Import-time side effects**: `server.py` reads `FIRECREST_URL` and raises if it's
   missing, so tests import the mixins (or `auth`) directly with a mock `client` rather
-  than importing `server`.
-- **Per-system instructions**: `context/<cluster>.md`, if it exists, is passed as the
-  FastMCP `instructions`, where `<cluster>` is `cluster_name()` (see below). One server
-  process serves one system; `.mcp.json` runs two instances.
+  than importing `server`. Only `tests/test_server.py` imports it, after setting
+  `FIRECREST_URL`.
+- **Instructions**: the FastMCP `instructions` are `ground_rules.md`, sent by every
+  server, followed by `context/<cluster>.md` if it exists, where `<cluster>` is
+  `cluster_name()`. Each file starts with a `###` header, because Claude Code puts each
+  server's instructions under a `##` header. A context file holds only what the
+  instructions must say: the pointer to the cluster's documentation MCP server, facts
+  that this server's tools or config depend on, and facts that agents get confidently
+  wrong. Anything the documentation server covers, or that only describes the
+  platform, stays out.
 - **Auth** (`auth.py`, tested in `tests/test_auth.py`): `TokenAuth.get_access_token`
   re-reads the token file on every request (so users can refresh it in place), refuses
   it if group/other permission bits are set, and checks the JWT `exp` without
   verifying the signature.
-- **Caching**: read-only status/job-query tools are wrapped in
-  `cachetools.func.ttl_cache` (stacked under `@tool()`).
+- **Caching**: read-only status and job-query tools are wrapped in `ttl_cache` under
+  `@tool()`. A tool that changes jobs calls `job_info.cache_clear()`, as `submit` and
+  `cancel_job` do.
 
 ### Config file
 
-`policy.py` enforces `.firecrest-mcp.toml` (see README), read on every call and
-failing closed. `cluster_name()` picks the `[<cluster>]` table from the `FIRECREST_URL`
-host; it applies to every `system_name`. Tools check all of their checked arguments
-before calling the client:
+`config.py` reads `.firecrest-mcp.toml` on every call and fails closed. Tools check all
+of their checked arguments before calling the client:
 
-- `load_cluster().check_remote_paths(*paths)` for remote paths, skipping `None`.
-  `PATH_ALIASES` lists directories a cluster reaches under two names (LUMI's
-  `/project` and `/projappl`).
-- `check_local_paths(*paths)` for local paths, skipping `None`.
-- `ClusterPolicy.account(account)` for accounts. It returns `default_account` for
-  `None`; pass the result on to the client. Tools that may run a transfer job call
-  `check_transfer(account, *paths)`, which checks both.
-- `ClusterPolicy.check_group(group)` for `chgrp`.
-- `own_jobs(client, system_name, jobs, jobid)` for job queries and for tools that act
-  on a job by ID, since FirecREST returns any user's job by ID.
-- `submit` reads the script itself, checks it with `ClusterPolicy.job_options`
-  (`#SBATCH` parsing is in `sbatch.py`) and submits it as `script_str`.
+- `load_cluster_config().check_remote_paths(*paths)` for remote paths.
+- `check_local_paths(*paths)` for local paths.
+- `ClusterConfig.checked_account(account)` for accounts. It returns
+  `default_account` for `None`. Pass the result on to the client. Tools that may run
+  a transfer job call `checked_transfer(account, *paths)`, which checks both.
+- `ClusterConfig.check_group(group)` for `chgrp`.
+- `own_jobs(client, system_name, jobs, jobid)` in `tools/compute.py` for job queries,
+  and `check_own_job(client, system_name, jobid)` for tools that act on a job by ID,
+  because FirecREST returns any user's job by ID.
+- `ClusterConfig.checked_job_options` for `submit`. Pass the account and partition it
+  returns to the client, because they override the script's `#SBATCH` lines.
 
-When changing a tool's checked parameters, update `TOOL_CALLS` (and `ACCOUNT_TOOLS`)
-in `tests/policy/test_tools.py`. The `config` fixture in `tests/policy/conftest.py`
-chdirs into a temp dir and returns a function that writes the config there.
-
-`pytest` runs with `--import-mode=importlib` (set in `pyproject.toml`).
+When changing a tool's checked parameters, update `TOOLS_RESTRICTED` and
+`TOOLS_WITH_ACCOUNT` in `tests/config/test_tools.py`. A new tool goes into
+`TOOLS_RESTRICTED`, or into `TOOLS_NOT_RESTRICTED` if the config controls none of its
+arguments, and into `MOCK_CLIENT_RESULTS` if the client returns something other than
+a dict for it.

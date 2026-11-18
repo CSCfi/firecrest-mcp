@@ -1,16 +1,16 @@
-"""Tests of the remote path checks."""
+"""Tests for the remote path checks."""
 
 import pytest
 from fastmcp.exceptions import ToolError
 
-from firecrest_mcp.policy import load_cluster
+from firecrest_mcp.config import load_cluster_config
 
 # Unless a test writes its own config, the paths below are checked against the
 # default CONFIG in conftest.py.
 
 
 def check_remote_paths(*paths: str | None) -> None:
-    load_cluster().check_remote_paths(*paths)
+    load_cluster_config().check_remote_paths(*paths)
 
 
 @pytest.mark.parametrize(
@@ -35,11 +35,14 @@ def test_allowed(config, path):
         "/scratch",
         "/scratch/project_10",
         "/projappl/project_10/file",
+        # PurePosixPath keeps a leading // as a separate root, so this path is not
+        # below /scratch.
         "//scratch/project_1/file",
     ],
 )
 def test_denied(config, path):
-    """Parents, siblings with a shared name prefix and //-paths are denied."""
+    """Parents, siblings with a shared name prefix and paths that start with // are
+    denied."""
     config()
     with pytest.raises(ToolError, match="is not in"):
         check_remote_paths(path)
@@ -86,14 +89,17 @@ def test_other_special_characters_allowed(config):
         pytest.param('["/scratch/*"]', "/scratch/project_1/file", id="not-a-pattern"),
         pytest.param('["/project/project_1"]', "/projappl/project_2/x", id="alias"),
         pytest.param(
-            '["/project/project_1"]', "/projectx/project_1", id="alias-prefix"
+            '["/projapplx/project_1"]', "/projectx/project_1/f", id="alias-prefix"
         ),
     ],
 )
 def test_denied_by_config(config, remote_paths, path):
     """An empty or missing remote_paths allows nothing, entries are literal paths
     rather than patterns, and the LUMI alias maps only whole directories."""
-    config("[lumi]\n" + (f"remote_paths = {remote_paths}\n" if remote_paths else ""))
+    content = "[lumi]\n"
+    if remote_paths is not None:
+        content += f"remote_paths = {remote_paths}\n"
+    config(content)
     with pytest.raises(ToolError, match="is not in remote_paths"):
         check_remote_paths(path)
 

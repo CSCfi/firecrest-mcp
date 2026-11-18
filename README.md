@@ -4,10 +4,14 @@ Lets an AI agent on your workstation, such as Claude Code or OpenCode, work on H
 clusters through FirecREST: browse and transfer files, and submit and monitor Slurm
 jobs. The agent runs locally and reaches the cluster only through this server's tools.
 A config file limits what the tools can do (see [Config file](#config-file)).
+[Safeguards](docs/safeguards.md) lists the ways the server limits the agent and what
+it doesn't restrict.
 
 The server is built for CSC's LUMI and Roihu, which get cluster-specific instructions
 for the agent. Other clusters with a FirecREST v2 API should work without them, and can
-be given their own (see [Other clusters](#other-clusters)).
+be given their own (see [Other clusters](#other-clusters)). For LUMI and Roihu, also add
+the documentation servers run by CSC and the LUMI AI Factory (see
+[Documentation servers](#documentation-servers)).
 
 ## Installation
 
@@ -19,17 +23,10 @@ cd firecrest-mcp
 uv tool install .
 ```
 
-Add the server to your agent's global MCP configuration once for each cluster you want
-to use. This makes it available wherever you start the agent.
-`examples/claude-code/mcp.json` and `examples/opencode/opencode.json` have entries for
-LUMI and Roihu that you can add to your Claude Code or OpenCode configuration. They
-start the server with `uvx firecrest-mcp`, which runs the version installed with
-`uv tool install .`.
-
 To update the server, pull the latest changes in the repo and run
 `uv tool install --reinstall .` there.
 
-## Usage
+## Setup
 
 Get a FirecREST token (for LUMI and Roihu, see
 [CSC's documentation](https://docs.csc.fi/computing/firecrest/)) and save it
@@ -43,18 +40,6 @@ chmod 600 ~/.firecrest-token
 nano ~/.firecrest-token   # or any text editor: paste the token and save
 ```
 
-To keep the token somewhere else, set the `FIRECREST_TOKEN_PATH` environment variable in
-each server's entry in your MCP configuration. In Claude Code:
-
-```json
-"env": {
-  "FIRECREST_URL": "https://api.lumi.csc.fi/v1",
-  "FIRECREST_TOKEN_PATH": "~/secrets/firecrest-token"
-}
-```
-
-OpenCode calls the same setting `environment`.
-
 Each local project you use with FirecREST gets its own config file,
 `.firecrest-mcp.toml`, which limits what the agent working in that project can do on the
 clusters. Copy the example config into the project directory:
@@ -65,7 +50,65 @@ cp path/to/firecrest-mcp/examples/firecrest-mcp.toml .firecrest-mcp.toml
 
 Then edit it (see [Config file](#config-file)). The server reads it on every call, so
 changes take effect without restarting the agent. The server looks for the config in the
-directory the agent starts in, so start the agent from the project directory.
+directory it starts in, which depends on how it runs.
+
+## Connecting
+
+The server uses stdio by default, and the agent starts the server from its MCP
+configuration. We strongly recommend running the agent in a container instead, so that
+it can only reach the files you mount into it, and not your FirecREST token or other
+credentials. The agent then connects over HTTP to a server you start outside the
+container.
+
+### stdio
+
+Add the server to your agent's global MCP configuration once for each cluster you want
+to use. This makes it available wherever you start the agent.
+`examples/claude-code/mcp-stdio.json` has entries for LUMI and Roihu that you can add to
+your Claude Code configuration. They start the server with `firecrest-mcp`, which runs
+the version installed with `uv tool install .`. The file uses Claude Code's format.
+Other agents use similar fields, often the same `command`, `args` and `env`, so adapt
+the entries to your agent's MCP configuration.
+
+Start the agent from the project directory, because the server starts there too and
+reads the project's config there.
+
+To keep the token somewhere else, set the `FIRECREST_TOKEN_PATH` environment variable in
+each server's entry in your MCP configuration. In Claude Code:
+
+```json
+"env": {
+  "FIRECREST_URL": "https://api.lumi.csc.fi/v1",
+  "FIRECREST_TOKEN_PATH": "~/secrets/firecrest-token"
+}
+```
+
+### HTTP
+
+If the agent runs in a container, start the server outside the container from the
+project directory, and let the agent connect to it over HTTP. The token then stays
+outside the container. [Connecting over HTTP](docs/http.md) gives the commands for the
+server, Podman and the agent.
+
+## Documentation servers
+
+This server's instructions cover only the basics of each cluster, so for modules,
+software or quotas the agent relies on its training, which may be out of date. CSC and
+the LUMI AI Factory run public MCP servers that let the agent search their current
+documentation. They need no token. Add them to your agent's global MCP configuration
+next to this server.
+
+| Server | Searches | Endpoint |
+|---|---|---|
+| [CSC Documentation MCP server](https://docs.csc.fi/computing/ai-tools/docs-mcp/) | CSC's user guide, which covers Roihu | `https://mcp.docs.csc.fi` |
+| [LUMI AI Factory MCP server](https://docs.lumi-supercomputer.eu/laif/software/agent-infrastructure/#mcp-server) | LUMI's documentation and AI guide. It also reports LUMI's service status. | `https://lumi-aif-agents.2.rahtiapp.fi/mcp` |
+
+In Claude Code:
+
+```bash
+claude mcp add --scope user --transport http csc-docs https://mcp.docs.csc.fi
+claude mcp add --scope user --transport http lumi-aif https://lumi-aif-agents.2.rahtiapp.fi/mcp
+```
 
 ## Config file
 
@@ -73,11 +116,16 @@ Tools only accept what the project's `.firecrest-mcp.toml` allows. A missing fil
 or key allows none of the operations it controls, and unknown keys are errors. Each
 cluster has a table named after its `FIRECREST_URL` host (`api.roihu.csc.fi` is
 `[roihu]`), and the table covers all of the cluster's FirecREST systems (`cpu` and `gpu`
-on Roihu, `lumi` on LUMI). See `examples/firecrest-mcp.toml` for every key.
+on Roihu, `lumi` on LUMI). See `examples/firecrest-mcp.toml` for every key, and
+[Safeguards](docs/safeguards.md) for how the server applies them.
 
 Status tools, and job tools other than the `submit` tool, work without a config, since
 they only read the cluster's status or act on your own jobs, with no paths or accounts
 to check.
+
+The `config` tool shows the agent the parts of the config that its server applies:
+`local_paths` and the cluster's table, with every key. It fails, like the other tools,
+when the config is missing or invalid.
 
 The file tools for copying, moving, deleting, compressing, extracting, uploading and
 downloading need an account, because they may run a transfer job, a Slurm job that
@@ -88,42 +136,46 @@ transfer job runs. The agent can name the account when it calls the tool, or you
 The `groups` key lists the groups that the `chgrp` tool may set on a file. This lets the
 agent share a file you moved into a project directory with the project's members.
 
-### Paths
+### Risks
 
-Paths on the cluster must lie in or below an entry of `remote_paths`. Wildcards such as
-`*` don't work in the entries. Remote paths must be absolute and must not contain `..`,
-single quotes or control characters. Symlinks on the cluster aren't resolved, so a link
-inside an allowed directory can lead outside it. On LUMI, `/project` and `/projappl` are
-the same directory, so the server allows both names when the config lists either.
+**Don't list your home directory or other places with credentials, such as `~/.ssh`, in
+`local_paths`.** The server protects only the token file and files that could widen the
+agent's access or run commands (the config file and `.mcp.json`, `.claude/` and `.git/`
+in the project directory). It can't know where else you keep secrets, so the agent can
+send anything else in `local_paths` to the cluster.
 
-The upload, download and submit tools use paths on your workstation, which must lie in
-or below an entry of `local_paths`. Wildcards don't work here either. Local paths may be
-relative to the project directory, and they're resolved before they're checked, so a
-symlink can't lead outside `local_paths`. The config file, `.mcp.json`, `.claude/`,
-`.git/` and the token file are always denied. **Nothing else is protected, so don't list
-your home directory or other places with credentials, such as `~/.ssh`, in
-`local_paths`.**
+**The `submit` tool doesn't check the job script.** Its commands run with all of your
+permissions, including outside `remote_paths`.
 
-### Jobs
+### Agent permissions
 
-The `submit` tool checks the job options in both its arguments and the job script's
-`#SBATCH` lines. The account, partition and reservation must be listed in the config,
-and the working directory and the output, error and input files must be under
-`remote_paths`. The tool also refuses `SBATCH_*` and `SLURM_*` environment variables,
-which could set job options around these checks. The checks only cover job options, so
-**a job's commands still run with all of your permissions.**
+The agent could widen its own access by editing `.firecrest-mcp.toml`, or read your
+token, with its own tools. The server's instructions tell it not to, which stops an
+agent that follows them, but not one that ignores them, for example after a prompt
+injection. If your agent has permission settings, use them to deny it writes to the
+config and reads of the token file. In Claude Code, for example, add these keys to
+`~/.claude/settings.json`, merged with what is already there, and start a new session:
 
-If both the `submit` tool's arguments and the job script's `#SBATCH` lines set an
-account, both accounts must be listed in the config. **Where they differ, the argument
-wins**, as command-line options do with `sbatch`. For example, a job submitted with
-`account="project_1"` and `#SBATCH -A project_2` is billed to `project_1`. The same goes
-for the partition. When neither the arguments nor the script set an account, the job
-uses `default_account`, and likewise `default_partition` for the partition.
+```json
+{
+  "permissions": {
+    "deny": ["Edit(.firecrest-mcp.toml)", "Read(~/.firecrest-token)"]
+  },
+  "sandbox": {
+    "filesystem": {
+      "denyWrite": ["//**/.firecrest-mcp.toml"],
+      "denyRead": ["~/.firecrest-token"]
+    }
+  }
+}
+```
 
-**Transfer jobs run in the partition that FirecREST is set up to use for them
-(`interactive` on LUMI and Roihu), even if `partitions` in the config doesn't list it.**
-
-Job tools only show your own jobs, and refuse another user's job ID.
+The `Edit` rule stops the Edit and Write tools from changing the config in any project,
+and the `Read` rule stops the Read tool from reading the token. The sandbox entries stop
+Bash commands from doing either, but only where the
+[sandbox](https://code.claude.com/docs/en/sandboxing) is turned on. If you set
+`FIRECREST_TOKEN_PATH`, use that path instead. This makes it harder for the agent, not
+impossible.
 
 ## Other clusters
 
@@ -138,20 +190,31 @@ server won't start without it. To adapt the server to another cluster:
   For example, `https://api.hpc.example.org/v1` is the cluster `hpc`, with the table
   `[hpc]`.
 - Optionally, add `src/firecrest_mcp/context/<cluster name>.md` (e.g. `hpc.md`) with
-  instructions for the agent, such as its partitions and file systems (see `lumi.md`),
-  and reinstall. A file with any other name is ignored without a warning.
+  instructions for the agent, such as where its documentation is and what the agent
+  should know before it looks there (see `lumi.md`), and reinstall. A file with any
+  other name is ignored without a warning. Start the file with a `###` header naming
+  the cluster. The server sends it after its ground rules for all clusters, in
+  `src/firecrest_mcp/ground_rules.md`.
 - If a directory has two names, as `/project` and `/projappl` do on LUMI, add it to
-  `PATH_ALIASES` in `src/firecrest_mcp/policy.py`.
+  `PATH_ALIASES` in `src/firecrest_mcp/config.py`.
 
 ## Development
 
 The repo is set up as a project of its own, with a `.firecrest-mcp.toml` in the repo
-root that git ignores. Its `.mcp.json` starts the server with `uv run`, which takes
-precedence over your global servers of the same name, so the server uses the checked-out
-code. Restart Claude Code after switching branches or editing the code.
+root that git ignores. To run the checked-out code, copy
+`dev/mcp-stdio.json` or `dev/mcp-http.json` to `.mcp.json` in the repo root, which
+git also ignores. Their servers are named `firecrest-lumi-dev` and
+`firecrest-roihu-dev`, so they don't clash with servers you installed for normal use.
 
-Install the pre-commit hooks, which run `ruff check`, `ruff format --check` and
-`ty check` before each commit:
+- `mcp-stdio.json` starts the server with `uv run firecrest-mcp`.
+  Restart Claude Code after switching branches or editing the code.
+- `mcp-http.json` connects to servers on ports 8000 and 8001. Start
+  them from the repo root with `uv run firecrest-mcp --transport http`, as
+  [Connecting over HTTP](docs/http.md) describes, and restart them after switching
+  branches or editing the code.
+
+Install the pre-commit hooks, which run `ruff check`, `ruff format --check`,
+`ty check` and `pytest` before each commit:
 
 ```bash
 uv run pre-commit install
