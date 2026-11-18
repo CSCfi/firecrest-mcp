@@ -21,21 +21,6 @@ from firecrest_mcp.auth import token_path
 CONFIG_PATH = Path(".firecrest-mcp.toml")
 
 
-def _protected_local_paths() -> list[Path]:
-    """Return the local paths that no tool may use, resolved."""
-    # A tool that writes to these files could change the server's or the agent's
-    # configuration or run code, and one that reads the token file could copy the
-    # token. Relative paths are relative to the working directory.
-    paths = [
-        CONFIG_PATH,
-        Path(".mcp.json"),
-        Path(".claude"),
-        Path(".git"),
-        token_path(),
-    ]
-    return [path.resolve() for path in paths]
-
-
 # Directories that a cluster has under two names, by cluster. Config entries and
 # checked paths are rewritten to the second name before they are compared, so
 # either name in the config allows both.
@@ -245,20 +230,34 @@ def _local_path_entries() -> list[str]:
     return entries
 
 
+def is_protected_local_path(path: str | os.PathLike) -> bool:
+    """Return whether no tool may use a local path: it is one of the protected paths
+    or lies below one. Both are resolved, following symlinks, and relative ones are
+    relative to the working directory."""
+    protected = [
+        CONFIG_PATH,
+        Path(".mcp.json"),
+        Path(".claude"),
+        Path(".git"),
+        token_path(),
+    ]
+    resolved = Path(path).expanduser().resolve()
+    return any(resolved.is_relative_to(p.resolve()) for p in protected)
+
+
 def check_local_paths(*paths: str | os.PathLike | None) -> None:
     """Raise a ToolError unless every given local path is one of the top-level
-    local_paths or lies below one. The paths from _protected_local_paths() are
-    refused even there. Relative entries and paths are relative to the
+    local_paths or lies below one. Paths for which is_protected_local_path() is
+    true are refused even there. Relative entries and paths are relative to the
     working directory, and both are resolved, following symlinks, before they are
     compared. ``None`` values are skipped."""
     allowed = [Path(entry).expanduser().resolve() for entry in _local_path_entries()]
-    protected = _protected_local_paths()
     for path in paths:
         if path is None:
             continue
-        resolved = Path(path).expanduser().resolve()
-        if any(resolved.is_relative_to(p) for p in protected):
+        if is_protected_local_path(path):
             raise ToolError(f"Local path {str(path)!r} is protected.")
+        resolved = Path(path).expanduser().resolve()
         if not any(resolved.is_relative_to(d) for d in allowed):
             raise _not_allowed("Local path", str(path), "local_paths")
 
