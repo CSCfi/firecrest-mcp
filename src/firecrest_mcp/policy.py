@@ -255,6 +255,12 @@ def load_cluster() -> ClusterPolicy:
         ) from None
 
 
+def protected_local_paths() -> list[Path]:
+    """Return the resolved local paths that no tool may use: PROTECTED_LOCAL_PATHS
+    and the token file."""
+    return [p.resolve() for p in (*PROTECTED_LOCAL_PATHS, token_path())]
+
+
 def check_local_paths(*paths: str | os.PathLike | None) -> None:
     """Raise a ToolError unless every given local path is one of the top-level
     local_paths or lies below one. Relative entries and paths are relative to the
@@ -264,8 +270,7 @@ def check_local_paths(*paths: str | os.PathLike | None) -> None:
     if not isinstance(entries, list) or not all(isinstance(e, str) for e in entries):
         raise _config_error("local_paths must be a list of strings.")
     allowed = [Path(entry).expanduser().resolve() for entry in entries]
-    protected = [p.resolve() for p in PROTECTED_LOCAL_PATHS]
-    protected.append(token_path().resolve())
+    protected = protected_local_paths()
     for path in paths:
         if path is None:
             continue
