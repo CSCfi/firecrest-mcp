@@ -417,7 +417,7 @@ class FirecrestFilesystemToolsMixin:
         target_path: Annotated[
             str,
             "the local directory to save the contents to, absolute or relative to the"
-            " server's working directory",
+            " server's working directory; it is created if it doesn't exist",
         ],
         account: TransferAccount = None,
     ) -> list[str]:
@@ -454,6 +454,9 @@ class FirecrestFilesystemToolsMixin:
                     account=account,
                     blocking=True,
                 )
+            # An empty directory's archive has no entry left to extract, which
+            # would create target_path.
+            os.makedirs(target_path, exist_ok=True)
             with tarfile.open(arch_local) as tar:
                 tar.extractall(target_path, filter=contents_filter(source_path))
         return sorted(os.listdir(target_path))

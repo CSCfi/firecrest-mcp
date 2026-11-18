@@ -1,9 +1,13 @@
 """Tests for the tools with a mock client: that every tool checks its arguments, that
 every tool works when it is called through FastMCP, and the behaviour of submit,
-read_file, chgrp, upload and download.
+read_file, chgrp, upload, download, pull and push.
 """
 
 import asyncio
+import io
+import posixpath
+import tarfile
+from unittest.mock import DEFAULT
 
 import pytest
 from fastmcp import Client, FastMCP
@@ -46,6 +50,8 @@ MOCK_CLIENT_RESULTS = {
     ),
     "job_info": [MOCK_OWN_JOB],
     "job_metadata": [{"jobId": "1", "script": "x"}],
+    "pull": None,
+    "push": None,
 }
 
 # Each tool with its remote path arguments, local path arguments and its other
@@ -66,6 +72,8 @@ TOOLS_RESTRICTED = [
     ("rm", ["path"], [], {}),
     ("upload", ["directory"], ["local_file"], {"filename": "f"}),
     ("download", ["source_path"], ["target_path"], {}),
+    ("push", ["target_path"], ["source_path"], {}),
+    ("pull", ["source_path"], ["target_path"], {}),
     ("submit", ["working_dir", "script_remote_path"], [], {}),
     ("submit", ["working_dir"], ["script_local_path"], {}),
 ]
@@ -92,7 +100,18 @@ TOOLS_WITH_ACCOUNT = [
     tool
     for tool in TOOLS_RESTRICTED
     if tool[0]
-    in {"mv", "compress", "extract", "cp", "rm", "upload", "download", "submit"}
+    in {
+        "mv",
+        "compress",
+        "extract",
+        "cp",
+        "rm",
+        "upload",
+        "download",
+        "pull",
+        "push",
+        "submit",
+    }
 ]
 
 
@@ -118,13 +137,47 @@ class Tools(
             name = entry[0]
             # A tool that is not in MOCK_CLIENT_RESULTS returns an empty dict.
             client_method(self, name).return_value = MOCK_CLIENT_RESULTS.get(name, {})
+        # pull extracts the archive it downloads, so the download must write one.
+        client.download.side_effect = download_archive(
+            posixpath.basename(ALLOWED_REMOTE_PATH), {}
+        )
+
+
+def download_archive(top, files, links=None):
+    """Return a side effect for the mock client's download. For pull's archive, it
+    writes an archive at target_path laid out as FirecREST's compress makes one of a
+    directory called top: every entry starts with top. files maps the paths of files
+    in the directory to their content, and links maps the paths of hard links to the
+    paths of the files they link to. A download of any other file only returns the
+    mock's return value."""
+
+    def download(system_name, source_path, target_path, **kwargs):
+        if not posixpath.basename(source_path).startswith(".fc_pull_"):
+            return DEFAULT
+        with tarfile.open(target_path, "w:gz") as tar:
+            directory = tarfile.TarInfo(top)
+            directory.type = tarfile.DIRTYPE
+            tar.addfile(directory)
+            for path, content in files.items():
+                info = tarfile.TarInfo(f"{top}/{path}")
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+            for path, target in (links or {}).items():
+                info = tarfile.TarInfo(f"{top}/{path}")
+                info.type = tarfile.LNKTYPE
+                info.linkname = f"{top}/{target}"
+                tar.addfile(info)
+        return DEFAULT
+
+    return download
 
 
 @pytest.fixture
 def tools(config, tmp_path, mock_client):
-    """Tools with the default config and an allowed local directory."""
+    """Tools with the default config and an allowed local directory. The allowed
+    local path is a directory, so that push can upload it."""
     config()
-    (tmp_path / "data").mkdir()
+    (tmp_path / ALLOWED_LOCAL_PATH).mkdir(parents=True)
     return Tools(mock_client)
 
 
@@ -167,6 +220,12 @@ def client_method(tools, name):
         return tools.client.view
     if name == "chgrp":
         return tools.client.chown
+    # pull and push call several client methods. These are the ones that get the
+    # paths and the account.
+    if name == "pull":
+        return tools.client.compress
+    if name == "push":
+        return tools.client.upload
     # Every other tool calls the client method of its own name.
     return getattr(tools.client, name)
 
@@ -566,3 +625,108 @@ def test_chmod_mode_must_be_numeric(tools, mode):
     with pytest.raises(ToolError, match="is not a numeric mode"):
         tools.chmod("lumi", ALLOWED_REMOTE_PATH, mode)
     tools.client.chmod.assert_not_called()
+
+
+def test_pull_archive_is_outside_source(tools):
+    """pull writes its archive next to the directory it compresses, as an archive
+    inside the directory would be compressed into itself."""
+    tools.pull("lumi", ALLOWED_REMOTE_PATH + "/", ALLOWED_LOCAL_PATH)
+    archive = tools.client.compress.call_args.kwargs["target_path"]
+    assert posixpath.dirname(archive) == posixpath.dirname(ALLOWED_REMOTE_PATH)
+    tools.client.rm.assert_called_once_with("lumi", path=archive, account="project_1")
+
+
+def test_pull_needs_parent_allowed(tools):
+    """pull refuses a directory whose parent, where the archive would be written, is
+    not allowed."""
+    with pytest.raises(ToolError, match="is not in"):
+        tools.pull("lumi", "/scratch/project_1", ALLOWED_LOCAL_PATH)
+    assert not tools.client.method_calls
+
+
+def test_pull_extracts_contents(tools, tmp_path):
+    """pull saves the contents of the directory into the local directory, without
+    the directory itself, and returns the local directory's entries."""
+    tools.client.download.side_effect = download_archive(
+        "x", {"a": b"a", "sub/b": b"b"}, links={"hard": "a"}
+    )
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, ALLOWED_LOCAL_PATH) == [
+        "a",
+        "hard",
+        "sub",
+    ]
+    local = tmp_path / ALLOWED_LOCAL_PATH
+    assert (local / "sub" / "b").read_bytes() == b"b"
+    assert (local / "hard").read_bytes() == b"a"
+
+
+def test_pull_empty_directory(tools, tmp_path):
+    """pull of an empty directory creates the local directory."""
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, "data/new") == []
+    assert (tmp_path / "data" / "new").is_dir()
+
+
+def test_push_skips_protected_paths(config, mock_client, tmp_path):
+    """push of the working directory leaves out the protected paths in it, and
+    symbolic links, and returns what it uploaded and what it skipped."""
+    config(
+        'local_paths = ["."]\n'
+        "[lumi]\n"
+        'remote_paths = ["/scratch/project_1"]\n'
+        'accounts = ["p"]\n'
+        'default_account = "p"\n'
+    )
+    tools = Tools(mock_client)
+    (tmp_path / "token").write_text("t")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("h")
+    (tmp_path / "a").write_text("a")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b").write_text("b")
+    (tmp_path / "link").symlink_to("a")
+    uploaded = []
+
+    def upload(system_name, local_file, **kwargs):
+        with tarfile.open(local_file) as tar:
+            uploaded.extend(tar.getnames())
+
+    tools.client.upload.side_effect = upload
+    assert tools.push("lumi", ".", ALLOWED_REMOTE_PATH) == {
+        "uploaded": ["a", "sub", "sub/b"],
+        "skipped": [".firecrest-mcp.toml", ".git", "token"],
+    }
+    assert uploaded == ["a", "sub", "sub/b"]
+
+
+@pytest.mark.parametrize(
+    ("name", "failing"),
+    [
+        ("pull", "compress"),
+        ("pull", "download"),
+        ("push", "upload"),
+        ("push", "extract"),
+    ],
+)
+@pytest.mark.parametrize("rm_fails", [False, True], ids=["rm-ok", "rm-fails"])
+def test_archive_removed_after_failure(tools, name, failing, rm_fails):
+    """When a step of pull or push fails, the remote archive, which the step may
+    have left behind, is removed. An error from the removal is ignored, as the
+    archive may not exist, and the step's error is raised."""
+    getattr(tools.client, failing).side_effect = RuntimeError("step failed")
+    if rm_fails:
+        tools.client.rm.side_effect = RuntimeError("rm failed")
+    remote_args, local_args = restricted_tool(name)[1:3]
+    with pytest.raises(RuntimeError, match="step failed"):
+        call(tools, name, remote_args, local_args, {})
+    tools.client.rm.assert_called_once()
+    assert ".fc_" in tools.client.rm.call_args.kwargs["path"]
+
+
+@pytest.mark.parametrize("name", ["pull", "push"])
+def test_archive_removal_error_after_success(tools, name):
+    """When pull or push succeeds but its archive can't be removed, the error is
+    raised, so a leftover archive doesn't go unnoticed."""
+    tools.client.rm.side_effect = RuntimeError("rm failed")
+    remote_args, local_args = restricted_tool(name)[1:3]
+    with pytest.raises(RuntimeError, match="rm failed"):
+        call(tools, name, remote_args, local_args, {})
