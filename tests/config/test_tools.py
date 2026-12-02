@@ -115,6 +115,13 @@ def restricted_tool(name):
 
 TRANSFER_TOOLS = [restricted_tool("upload"), restricted_tool("download")]
 
+# Tools that always wait for their transfer job, if one runs, and have no blocking
+# argument.
+WAITING_TOOLS = TRANSFER_TOOLS + [
+    restricted_tool("compress"),
+    restricted_tool("extract"),
+]
+
 
 # The tools with a mock FirecREST client, so no real system is contacted. The mock
 # has the client's signatures, so a call with a wrong argument name fails. Its
@@ -382,12 +389,13 @@ def test_transfer_returns_only_the_job(tools, name, transfer, arguments):
 
 @pytest.mark.parametrize(
     ("name", "remote_args", "local_args", "other_args"),
-    TRANSFER_TOOLS,
-    ids=ids(TRANSFER_TOOLS),
+    WAITING_TOOLS,
+    ids=ids(WAITING_TOOLS),
 )
-def test_transfer_waits_for_the_data(tools, name, remote_args, local_args, other_args):
+def test_transfer_waits_for_the_job(tools, name, remote_args, local_args, other_args):
     """upload and download always wait for the transfer job, because only then is the
-    data moved."""
+    data moved. compress and extract always wait, because they can't return the job.
+    """
     call(tools, name, remote_args, local_args, other_args)
     assert client_method(tools, name).call_args.kwargs["blocking"] is True
     # The agent can't ask for a transfer that doesn't wait.

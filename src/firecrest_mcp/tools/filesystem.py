@@ -166,8 +166,11 @@ class FirecrestFilesystemToolsMixin:
         blocking: Blocking = True,
         timeout: Timeout = None,
     ) -> dict:
-        """Rename/move a file, directory, or symlink at the source_path to the
-        target_path on system_name’s filesystem. This operation runs in a job.
+        """Move or rename a file, directory or symlink from source_path to target_path.
+        The move runs in a transfer job, and the tool returns the job's information.
+        Unless blocking is false, the tool call doesn't finish until the job has
+        succeeded, including the job's time in the Slurm queue. If blocking is false,
+        the call finishes as soon as the job is submitted.
         """
         account = load_config().checked_transfer(account, source_path, target_path)
         return self.client.mv(
@@ -188,9 +191,12 @@ class FirecrestFilesystemToolsMixin:
         dereference: Annotated[bool, "follow symbolic links"] = False,
         compression: Compression = "gzip",
         account: TransferAccount = None,
-        blocking: Blocking = True,
     ) -> None:
-        """Compress a directory or file."""
+        """Compress a directory or file. FirecREST compresses it directly, or in a
+        transfer job if that takes longer than the time limit that the systems tool
+        shows as ssh.timeout.commandExecution. The tool call doesn't finish until the
+        archive is complete, including a transfer job's time in the Slurm queue.
+        """
         account = load_config().checked_transfer(account, source_path, target_path)
         # match_pattern is left out: FirecREST puts it into a shell command without
         # escaping it.
@@ -201,7 +207,10 @@ class FirecrestFilesystemToolsMixin:
             dereference=dereference,
             compression=compression,
             account=account,
-            blocking=blocking,
+            # If the direct request times out, pyfirecrest starts a transfer job but
+            # returns None instead of the job. Without waiting, the agent couldn't
+            # follow the job.
+            blocking=True,
         )
 
     @tool()
@@ -212,9 +221,12 @@ class FirecrestFilesystemToolsMixin:
         target_path: Annotated[str, "the absolute path of the target directory"],
         compression: Compression = "gzip",
         account: TransferAccount = None,
-        blocking: Blocking = True,
     ) -> None:
-        """Extract compressed archives."""
+        """Extract a compressed archive. FirecREST extracts it directly, or in a
+        transfer job if that takes longer than the time limit that the systems tool
+        shows as ssh.timeout.commandExecution. The tool call doesn't finish until the
+        files are extracted, including a transfer job's time in the Slurm queue.
+        """
         account = load_config().checked_transfer(account, source_path, target_path)
         self.client.extract(
             system_name,
@@ -222,7 +234,8 @@ class FirecrestFilesystemToolsMixin:
             target_path=target_path,
             compression=compression,
             account=account,
-            blocking=blocking,
+            # pyfirecrest returns None instead of the transfer job, as in compress.
+            blocking=True,
         )
 
     @tool()
@@ -236,8 +249,11 @@ class FirecrestFilesystemToolsMixin:
         account: TransferAccount = None,
         timeout: Timeout = None,
     ) -> dict:
-        """Copy a file or a directory with its contents from source_path to
-        target_path, replacing an existing target. This operation runs in a job.
+        """Copy a file or a directory with its contents from source_path to target_path,
+        replacing an existing target. The copy runs in a transfer job, and the tool
+        returns the job's information. Unless blocking is false, the tool call doesn't
+        finish until the job has succeeded, including the job's time in the Slurm queue.
+        If blocking is false, the call finishes as soon as the job is submitted.
         """
         account = load_config().checked_transfer(account, source_path, target_path)
         return self.client.cp(
@@ -263,8 +279,12 @@ class FirecrestFilesystemToolsMixin:
         timeout: Timeout = None,
     ) -> dict | None:
         """Delete a file, or a directory with everything in it if recursive is true.
-        FirecREST first tries to delete it directly, and if that times out, it deletes
-        it in a transfer job.
+        FirecREST deletes it directly, or in a transfer job if that takes longer than
+        the time limit that the systems tool shows as ssh.timeout.commandExecution. The
+        tool returns None for a direct delete and the transfer job's information for a
+        transfer job. Unless blocking is false, the tool call doesn't finish until a
+        transfer job has succeeded, including the job's time in the Slurm queue. If
+        blocking is false, the call finishes as soon as the job is submitted.
         """
         account = load_config().checked_transfer(account, path)
         # FirecREST always deletes a directory with everything in it, so a directory
