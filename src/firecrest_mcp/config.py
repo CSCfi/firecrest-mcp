@@ -227,6 +227,15 @@ class Config(BaseModel):
             raise _not_allowed("Account", account, "accounts")
         return account
 
+    def check_job_account(self, jobid: str, account: str | None) -> None:
+        """Raise a ToolError unless the job's account is one of the accounts. A job
+        without an account is refused, as it can't be checked."""
+        if account not in self.accounts:
+            raise ToolError(
+                f"Job {jobid} runs under account {account!r}, which is not in accounts"
+                f" in {settings.config_file.absolute()}."
+            )
+
     def checked_transfer(self, account: str | None, *paths: str) -> str:
         """Check the remote paths of a tool that may run a transfer job, and return
         the account to use for the job."""

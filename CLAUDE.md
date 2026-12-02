@@ -78,8 +78,9 @@ checked arguments before calling the client:
   `checked_transfer(account, *paths)`, which checks both.
 - `Config.check_group(group)` for `chgrp`.
 - `own_jobs(client, system_name, jobs, jobid)` in `tools/compute.py` for job queries,
-  and `check_own_job(client, system_name, jobid)` for tools that act on a job by ID,
-  because FirecREST returns any user's job by ID.
+  because FirecREST returns any user's job by ID. Tools that act on a job by ID call
+  `check_job_allowed(client, system_name, jobid, config)`, which also refuses a job
+  whose account isn't in `accounts`, through `Config.check_job_account`.
 - `Config.checked_job_options` for `submit`. Pass the account and partition it returns
   to the client, because they override the script's `#SBATCH` lines.
 

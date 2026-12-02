@@ -112,6 +112,7 @@ lead outside it.
 | Argument | Tools | List |
 |---|---|---|
 | Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `submit` | `accounts` |
+| The job's account | `job_metadata`, `cancel_job`, `attach_to_job` | `accounts` |
 | Partition, reservation | `submit` | `partitions`, `reservations` |
 | Group | `chgrp` | `groups` |
 
@@ -136,6 +137,18 @@ FirecREST returns any user's job when asked for it by ID. `job_info` always asks
 user's own jobs only (`allusers=False`) and drops jobs that don't belong to the user.
 `job_metadata`, `cancel_job` and `attach_to_job` refuse a job ID that belongs to someone
 else. The user's name comes from `userinfo` and is cached for three minutes.
+
+`job_metadata`, `cancel_job` and `attach_to_job` also refuse the user's own job if its
+account isn't in `accounts`, or if FirecREST reports it without an account. For a job
+array, every task must be under a listed account. `job_metadata` returns the job's
+script, which shows another project's commands and data paths. A result of
+`job_metadata` is cached for a minute, so a change to `accounts` can take that long to
+apply to it.
+
+`job_info` is not limited to `accounts`. It lists all of the user's jobs, with their
+working directories, job names and the names of their steps. An `srun` step is named
+after the program it runs unless the script names it, so the agent can see which
+programs another project's jobs run, but not their arguments or data.
 
 ## Limitations
 

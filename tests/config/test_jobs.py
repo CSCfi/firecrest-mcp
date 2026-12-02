@@ -1,5 +1,5 @@
 """Tests for the job tools, which reach only the user's own jobs and cache the job
-list."""
+list. All but job_info reach only jobs under an account in the config."""
 
 import asyncio
 import shlex
@@ -12,8 +12,10 @@ from firecrest import UnexpectedStatusException
 
 from firecrest_mcp.tools.compute import JOB_INFO_TTL, FirecrestComputeToolsMixin
 
-MINE = {"jobId": 1, "user": "me"}
-THEIRS = {"jobId": 2, "user": "someone"}
+MINE = {"jobId": 1, "user": "me", "account": "project_1"}
+THEIRS = {"jobId": 2, "user": "someone", "account": "project_1"}
+# The user's own job under an account that the default config doesn't list.
+MINE_OTHER_PROJECT = {"jobId": 3, "user": "me", "account": "project_9"}
 # An output file of attach_to_job that the default config allows.
 OUTPUT_PATH = "/scratch/project_1/out.txt"
 
@@ -75,6 +77,56 @@ def test_other_users_job_by_id_denied(tool, args, config, mock_client):
         tools.client.cancel_job.assert_not_called()
 
 
+# The job tools that act on one job, with their arguments after the job ID.
+TOOLS_ON_ONE_JOB = [
+    ("job_metadata", []),
+    ("attach_to_job", ["rocm-smi", OUTPUT_PATH]),
+    ("cancel_job", []),
+]
+
+
+def assert_no_job_action(tools):
+    """Assert that no job tool reached the client's action for the job."""
+    tools.client.job_metadata.assert_not_called()
+    tools.client.attach_to_job.assert_not_called()
+    tools.client.cancel_job.assert_not_called()
+
+
+@pytest.mark.parametrize(("tool", "args"), TOOLS_ON_ONE_JOB)
+def test_job_under_other_account_denied(tool, args, config, mock_client):
+    """The user's own job under an account that isn't in accounts is refused, with an
+    error that names the account. So is a job that FirecREST reports without an
+    account, and a job array with one task under another account. The user can move
+    one pending task to another account with scontrol update JobId=<array>_<task>."""
+    config()
+    cases = [
+        ([MINE_OTHER_PROJECT], "'project_9'"),
+        ([{"jobId": 3, "user": "me"}], "None"),
+        ([MINE, MINE_OTHER_PROJECT], "'project_9'"),
+    ]
+    for jobs, account in cases:
+        tools = Tools(mock_client, jobs)
+        with pytest.raises(ToolError, match=f"runs under account {account}, which is"):
+            call(tools, tool, "3", *args)
+        assert_no_job_action(tools)
+
+
+@pytest.mark.parametrize(("tool", "args"), TOOLS_ON_ONE_JOB)
+def test_job_tool_without_config_denied(tool, args, config, mock_client):
+    """Without a config, the job tools that act on one job refuse every job, since
+    no account is allowed."""
+    tools = Tools(mock_client, [MINE])
+    with pytest.raises(ToolError, match="Config file"):
+        call(tools, tool, "1", *args)
+    assert_no_job_action(tools)
+
+
+def test_job_list_shows_other_accounts(mock_client):
+    """job_info lists the user's jobs under every account, also without a config."""
+    tools = Tools(mock_client, [MINE, MINE_OTHER_PROJECT])
+    assert call(tools, "job_info") == [MINE, MINE_OTHER_PROJECT]
+
+
 def test_job_list_after_submit(config, mock_client):
     """A job list right after submit asks FirecREST again and has the new job."""
     config()
@@ -86,8 +138,9 @@ def test_job_list_after_submit(config, mock_client):
     assert call(tools, "job_info") == [MINE, new_job]
 
 
-def test_job_list_after_cancel(mock_client):
+def test_job_list_after_cancel(config, mock_client):
     """A job list right after cancel_job asks FirecREST again and shows the change."""
+    config()
     cancelled_job = {"jobId": 1, "user": "me", "status": {"state": "CANCELLED"}}
     tools = Tools(mock_client, [MINE])
     assert call(tools, "job_info") == [MINE]

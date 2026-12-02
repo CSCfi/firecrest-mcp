@@ -25,8 +25,9 @@ DENIED_LOCAL_PATH = "x"
 
 # What the mock client's userinfo returns.
 MOCK_USERINFO = {"user": {"name": "me"}}
-# A job of that user. The job tools refuse a job of anyone else.
-MOCK_OWN_JOB = {"jobId": "1", "user": "me"}
+# A job of that user under an account in the default config. The job tools refuse a
+# job of anyone else, and all but job_info a job under another account.
+MOCK_OWN_JOB = {"jobId": "1", "user": "me", "account": "project_1"}
 
 # What the mock client returns for each tool. A tool that is not listed returns an
 # empty dict. None means that the client returns nothing.
@@ -78,6 +79,8 @@ TOOLS_RESTRICTED = [
         [],
         {"jobid": MOCK_OWN_JOB["jobId"], "command": "hostname"},
     ),
+    ("job_metadata", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
+    ("cancel_job", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
 ]
 
 # Tools with no argument that the config restricts, with the same fields as
@@ -88,8 +91,6 @@ TOOLS_NOT_RESTRICTED = [
     ("reservations", [], [], {}),
     ("userinfo", [], [], {}),
     ("job_info", [], [], {}),
-    ("job_metadata", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
-    ("cancel_job", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
 ]
 
 # Every tool. submit is listed twice, once for each kind of script path.

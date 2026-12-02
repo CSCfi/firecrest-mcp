@@ -121,9 +121,11 @@ cluster has a table named after its `--firecrest-url` host (`api.roihu.csc.fi` i
 on Roihu, `lumi` on LUMI). See `examples/firecrest-mcp.toml` for every key, and
 [Safeguards](docs/safeguards.md) for how the server applies them.
 
-Status tools, and job tools other than the `submit` tool, work without a config, since
-they only read the cluster's status or act on your own jobs, with no paths or accounts
-to check.
+The status tools and the `job_info` tool work without a config, since they only read
+the cluster's status or list your own jobs. `job_info` lists all of your jobs, including
+those under accounts that the config doesn't list, with their working directories, job
+names and the names of their steps. The other job tools act only on jobs under an
+account in `accounts`, so they need a config.
 
 The `show_config` tool shows the agent the parts of the config that its server applies:
 `local_paths` and the cluster's table, with every key. It fails, like the other tools,
