@@ -200,6 +200,11 @@ class FirecrestFilesystemToolsMixin:
         account = load_config().checked_transfer(account, source_path, target_path)
         # match_pattern is left out: FirecREST puts it into a shell command without
         # escaping it.
+        # pyfirecrest 3.10.0 starts the transfer job only when the direct request
+        # returns 408. FirecREST 2.6.0 and later return 504, so on those versions a
+        # compression over the time limit fails instead. pyfirecrest's commit 031566d
+        # accepts both, and tests/test_pyfirecrest_timeout.py fails once a release
+        # with it is installed.
         self.client.compress(
             system_name,
             source_path=source_path,
@@ -228,6 +233,8 @@ class FirecrestFilesystemToolsMixin:
         files are extracted, including a transfer job's time in the Slurm queue.
         """
         account = load_config().checked_transfer(account, source_path, target_path)
+        # An extraction over the time limit fails on FirecREST 2.6.0 and later, as in
+        # compress.
         self.client.extract(
             system_name,
             source_path=source_path,
@@ -296,6 +303,8 @@ class FirecrestFilesystemToolsMixin:
                 f"{path!r} is a directory. Pass recursive=True to delete it with"
                 " everything in it."
             )
+        # A delete over the time limit fails on FirecREST 2.6.0 and later, as in
+        # compress.
         return self.client.rm(
             system_name,
             path=path,
