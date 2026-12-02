@@ -121,6 +121,17 @@ def test_main_http_host_port(recorded_runs):
     assert recorded_runs[0]["port"] == 9000
 
 
+@pytest.mark.parametrize("option", ["-v", "--version"])
+def test_main_version(option, recorded_runs, capsys):
+    """-v and --version print the installed version and exit without --firecrest-url
+    and without starting the server."""
+    with pytest.raises(SystemExit) as exited:
+        main([option])
+    assert exited.value.code == 0
+    assert capsys.readouterr().out == f"firecrest-mcp {version('firecrest-mcp')}\n"
+    assert recorded_runs == []
+
+
 @pytest.mark.parametrize(
     "options", [["--host", "::1"], ["--port", "9000"], ["--allowed-host", "a"]]
 )

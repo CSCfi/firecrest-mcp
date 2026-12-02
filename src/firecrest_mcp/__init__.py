@@ -5,9 +5,11 @@ FirecREST.
 import argparse
 import logging
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from firecrest_mcp import settings
+from firecrest_mcp.metadata import PACKAGE_NAME
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -18,6 +20,10 @@ def main(argv: list[str] | None = None) -> None:
     same workstation.
     """
     parser = argparse.ArgumentParser(prog="firecrest-mcp", description=main.__doc__)
+    # Prints the installed version and exits before the required options are checked.
+    parser.add_argument(
+        "-v", "--version", action="version", version=f"%(prog)s {version(PACKAGE_NAME)}"
+    )
     parser.add_argument(
         "-u",
         "--firecrest-url",
