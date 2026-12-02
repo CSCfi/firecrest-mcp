@@ -3,6 +3,7 @@
 """
 
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import httpx
@@ -17,7 +18,11 @@ from firecrest.v2 import Firecrest
 from firecrest_mcp import settings
 from firecrest_mcp.auth import TokenAuth
 from firecrest_mcp.config import cluster_name
-from firecrest_mcp.metadata import get_server_metadata, get_update_message
+from firecrest_mcp.metadata import (
+    PACKAGE_NAME,
+    get_server_metadata,
+    get_update_message,
+)
 from firecrest_mcp.tools.clientless import show_config
 from firecrest_mcp.tools.compute import FirecrestComputeToolsMixin
 from firecrest_mcp.tools.filesystem import FirecrestFilesystemToolsMixin
@@ -26,6 +31,10 @@ from firecrest_mcp.tools.status import FirecrestStatusToolsMixin
 # How long to wait for a connection to FirecREST, in seconds. A request has no time
 # limit once it is connected, so that large direct transfers aren't cut off.
 CONNECT_TIMEOUT = 10
+
+# Lets FirecREST's logs tell this server's requests from those of other clients,
+# which send httpx's default "python-httpx/<version>".
+USER_AGENT = f"{PACKAGE_NAME}/{version(PACKAGE_NAME)} python-httpx/{httpx.__version__}"
 
 
 class FirecrestClientWrapper(
@@ -43,6 +52,9 @@ class FirecrestClientWrapper(
         self.client.timeout = httpx.Timeout(
             connect=CONNECT_TIMEOUT, read=None, write=None, pool=None
         )
+        # pyfirecrest has no option for the User-Agent, so it is set on the private
+        # httpx session that sends all of its requests.
+        self.client._session.headers["User-Agent"] = USER_AGENT
 
 
 class ConnectionErrorMiddleware(Middleware):
