@@ -1,6 +1,7 @@
 # Copy to .firecrest-mcp.toml in your local project directory, and replace the
-# placeholder projects with your own. A missing key allows nothing. A server started
-# with --config reads the file it names instead and ignores .firecrest-mcp.toml.
+# placeholder projects and username with your own. A missing key allows nothing. A
+# server started with --config reads the file it names instead and ignores
+# .firecrest-mcp.toml.
 
 # Local files and directories that the upload, download and submit tools may use. A
 # directory includes everything below it. Relative entries start from the project
@@ -11,7 +12,10 @@ local_paths = ["."]
 # The server with --firecrest-url https://api.lumi.csc.fi/v1.
 [lumi]
 # Remote directories that the tools may use, with everything below them.
-remote_paths = ["/scratch/project_xxxxxxxxx", "/projappl/project_xxxxxxxxx"]
+remote_paths = [
+    "/scratch/project_xxxxxxxxx/username",
+    "/projappl/project_xxxxxxxxx/username",
+]
 accounts = ["project_xxxxxxxxx"]
 default_account = "project_xxxxxxxxx"  # when no account is given
 partitions = ["debug", "small", "dev-g", "small-g"]
@@ -21,7 +25,10 @@ groups = []  # groups that chgrp may set, e.g. ["project_xxxxxxxxx"]
 
 # Covers both of Roihu's systems, cpu and gpu, so GPU jobs must name their partition.
 [roihu]
-remote_paths = ["/scratch/project_xxxxxxx", "/projappl/project_xxxxxxx"]
+remote_paths = [
+    "/scratch/project_xxxxxxx/username",
+    "/projappl/project_xxxxxxx/username",
+]
 accounts = ["project_xxxxxxx"]
 default_account = "project_xxxxxxx"  # when no account is given
 partitions = ["test", "small", "gputest", "gpumedium"]
