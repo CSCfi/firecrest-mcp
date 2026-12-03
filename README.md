@@ -127,11 +127,17 @@ The `config` tool shows the agent the parts of the config that its server applie
 `local_paths` and the cluster's table, with every key. It fails, like the other tools,
 when the config is missing or invalid.
 
-The file tools for copying, moving, deleting, compressing, extracting, uploading and
-downloading need an account, because they may run a transfer job, a Slurm job that
-FirecREST starts for large or slow file operations. The account is required even if no
-transfer job runs. The agent can name the account when it calls the tool, or you can set
-`default_account` in the config so that it doesn't have to.
+The file tools for copying, moving, deleting, compressing, extracting, uploading,
+downloading, pushing and pulling need an account, because they may run a transfer job, a
+Slurm job that FirecREST starts for large or slow file operations. The account is
+required even if no transfer job runs. The agent can name the account when it calls the
+tool, or you can set `default_account` in the config so that it doesn't have to.
+
+The `push` and `pull` tools copy a whole directory between `local_paths` and
+`remote_paths` through a temporary archive. `pull` writes its archive next to the remote
+directory, so that directory's parent must be in `remote_paths` too, and it leaves
+existing local files unchanged. `push` leaves out links and protected local paths. Both
+tools return what they copied and what they skipped.
 
 The `groups` key lists the groups that the `chgrp` tool may set on a file. This lets the
 agent share a file you moved into a project directory with the project's members.

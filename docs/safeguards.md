@@ -21,7 +21,7 @@ The server offers only a subset of the pyfirecrest v2 client as tools:
 |---|---|
 | Status | `systems`, `partitions`, `reservations`, `userinfo` |
 | Files | `list_files`, `read_file`, `checksum`, `stat`, `chmod`, `chgrp`, `symlink`, `mkdir`, `mv`, `cp`, `rm`, `compress`, `extract` |
-| Transfer | `upload`, `download` |
+| Transfer | `upload`, `download`, `push`, `pull` |
 | Jobs | `submit`, `job_info`, `job_metadata`, `cancel_job`, `attach_to_job` |
 
 The tools leave out these parts of the client:
@@ -50,12 +50,13 @@ fails with the same error as the other tools when the file is missing or invalid
 
 ## Local paths
 
-`upload`, `download`, and `submit` with `script_local_path` take a path on the
-workstation. It must be an entry of `local_paths` or lie below one. Paths are compared
-by whole components, so `data_old` is not under `data`. Wildcards in the entries are
-not expanded. The server checks where the path really leads, so a symlink or `..` can't
-reach outside `local_paths`. Relative paths start from the project directory. An empty
-entry is a config error, so the whole project directory must be written as `.`.
+`upload`, `download`, `push`, `pull`, and `submit` with `script_local_path` take a path
+on the workstation. It must be an entry of `local_paths` or lie below one. Paths are
+compared by whole components, so `data_old` is not under `data`. Wildcards in the
+entries are not expanded. The server checks where the path really leads, so a symlink
+or `..` can't reach outside `local_paths`. Relative paths start from the project
+directory. An empty entry is a config error, so the whole project directory must be
+written as `.`.
 
 Overwriting some files on the workstation with `download` could widen what the agent may
 do or make it run commands, while `upload` could send the token to the cluster. The
@@ -64,6 +65,9 @@ server refuses these paths even if `local_paths` allows them:
 - the config file `.firecrest-mcp.toml`,
 - `.mcp.json`, `.claude/` and `.git/` in the project directory,
 - the token file.
+
+`push` leaves these paths, and symbolic links, out of the directory it uploads.
+`pull` never overwrites a file that already exists on the workstation.
 
 ## System names and job IDs
 
@@ -86,6 +90,8 @@ All file, transfer and job tools that take a path on the cluster check it:
 - `symlink` checks both the path of the new link and the path it points to. `upload`
   checks the target directory joined with the file name, and refuses a file name that
   is empty or contains `/`.
+- `pull` also checks the path of its temporary archive, which it writes next to the
+  remote directory, so the directory's parent must be allowed too.
 
 The server doesn't resolve symlinks on the cluster, so a link inside `remote_paths` can
 lead outside it.
@@ -94,7 +100,7 @@ lead outside it.
 
 | Argument | Tools | List |
 |---|---|---|
-| Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `submit` | `accounts` |
+| Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `push`, `pull`, `submit` | `accounts` |
 | Partition, reservation | `submit` | `partitions`, `reservations` |
 | Group | `chgrp` | `groups` |
 
@@ -103,9 +109,9 @@ allows such a value if every item in it is listed. If `default_account` isn't in
 `accounts` or `default_partition` isn't in `partitions`, the config is invalid and every
 tool that reads it fails.
 
-`mv`, `cp`, `rm`, `compress`, `extract`, `upload` and `download` may start a transfer
-job, so they always pass an account, even when no job runs. If the agent gives none,
-they use `default_account`, and fail if that is not set.
+`mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `push` and `pull` may
+start a transfer job, so they always pass an account, even when no job runs. If the
+agent gives none, they use `default_account`, and fail if that is not set.
 
 ## Jobs
 
@@ -134,6 +140,8 @@ account before giving it a token:
   [README](../README.md#agent-permissions) has an example for Claude Code.
 - Sending any file in `local_paths` to the cluster. Only `.firecrest-mcp.toml`,
   `.mcp.json`, `.claude/`, `.git/` and the token file are protected.
+- Creating a protected path that doesn't exist yet, such as `.mcp.json` or `.claude/`,
+  with `pull` into the project directory.
 - Following a symlink on the cluster from inside `remote_paths` to outside it.
 - Reading anything a job writes to an allowed directory.
 - Starting transfer jobs in FirecREST's transfer partition (`interactive` on LUMI and
