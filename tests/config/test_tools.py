@@ -646,23 +646,46 @@ def test_pull_needs_parent_allowed(tools):
 
 def test_pull_extracts_contents(tools, tmp_path):
     """pull saves the contents of the directory into the local directory, without
-    the directory itself, and returns the local directory's entries."""
+    the directory itself, and returns the paths it saved."""
     tools.client.download.side_effect = download_archive(
         "x", {"a": b"a", "sub/b": b"b"}, links={"hard": "a"}
     )
-    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, ALLOWED_LOCAL_PATH) == [
-        "a",
-        "hard",
-        "sub",
-    ]
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, ALLOWED_LOCAL_PATH) == {
+        "pulled": ["a", "hard", "sub/b"],
+        "skipped": [],
+    }
     local = tmp_path / ALLOWED_LOCAL_PATH
     assert (local / "sub" / "b").read_bytes() == b"b"
     assert (local / "hard").read_bytes() == b"a"
 
 
+def test_pull_keeps_existing_files(tools, tmp_path):
+    """pull leaves files that already exist locally unchanged and returns them
+    under skipped, and extracts the rest. An existing directory isn't skipped."""
+    local = tmp_path / ALLOWED_LOCAL_PATH
+    (local / "sub").mkdir(parents=True)
+    (local / "a").write_bytes(b"local")
+    (local / "sub" / "b").write_bytes(b"local")
+    (local / "dangling").symlink_to("missing")
+    tools.client.download.side_effect = download_archive(
+        "x", {"a": b"a", "sub/b": b"b", "sub/c": b"c", "dangling": b"d"}
+    )
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, ALLOWED_LOCAL_PATH) == {
+        "pulled": ["sub/c"],
+        "skipped": ["a", "dangling", "sub/b"],
+    }
+    assert (local / "a").read_bytes() == b"local"
+    assert (local / "sub" / "b").read_bytes() == b"local"
+    assert (local / "sub" / "c").read_bytes() == b"c"
+    assert not (tmp_path / ALLOWED_LOCAL_PATH / "missing").exists()
+
+
 def test_pull_empty_directory(tools, tmp_path):
     """pull of an empty directory creates the local directory."""
-    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, "data/new") == []
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, "data/new") == {
+        "pulled": [],
+        "skipped": [],
+    }
     assert (tmp_path / "data" / "new").is_dir()
 
 
@@ -693,7 +716,7 @@ def test_push_skips_protected_paths(config, mock_client, tmp_path):
     tools.client.upload.side_effect = upload
     assert tools.push("lumi", ".", ALLOWED_REMOTE_PATH) == {
         "uploaded": ["a", "sub", "sub/b"],
-        "skipped": [".firecrest-mcp.toml", ".git", "token"],
+        "skipped": [".firecrest-mcp.toml", ".git", "link", "token"],
     }
     assert uploaded == ["a", "sub", "sub/b"]
 

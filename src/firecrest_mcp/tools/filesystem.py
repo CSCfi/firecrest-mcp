@@ -30,11 +30,13 @@ from firecrest_mcp.tools.params import (
 )
 
 
-def contents_filter(source_path: str):
+def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
     """Return a tarfile extraction filter for an archive that FirecREST's compress
     made of source_path. Its entries start with the directory's name, which the
-    filter removes, so the contents are extracted without the directory itself. The
-    entries are then checked with tarfile's "data" filter."""
+    filter removes, so the contents are extracted without the directory itself. An
+    entry whose path already exists in the destination is left out, so local files
+    are never overwritten, and its path is added to skipped. The other entries are
+    checked with tarfile's "data" filter, and their paths are added to pulled."""
     top = posixpath.basename(posixpath.normpath(source_path))
     prefix = top + "/"
 
@@ -47,7 +49,17 @@ def contents_filter(source_path: str):
             member = member.replace(
                 linkname=member.linkname.removeprefix(prefix), deep=False
             )
-        return tarfile.data_filter(member, dest)
+        # lexists, as tarfile would write a file through a dangling symbolic link.
+        local = os.path.join(dest, member.name)
+        if os.path.lexists(local):
+            # An existing directory is no conflict: the entries in it are checked
+            # on their own.
+            if not (member.isdir() and os.path.isdir(local)):
+                skipped.append(member.name)
+            return None
+        member = tarfile.data_filter(member, dest)
+        pulled.append(member.name)
+        return member
 
     return strip_top
 
@@ -420,9 +432,11 @@ class FirecrestFilesystemToolsMixin:
             " server's working directory; it is created if it doesn't exist",
         ],
         account: TransferAccount = None,
-    ) -> list[str]:
-        """Download the contents of a remote directory into a local directory. Returns
-        the entries of the local directory.
+    ) -> dict[str, list[str]]:
+        """Download the contents of a remote directory into a local directory. Paths
+        that already exist locally are left unchanged. Returns the downloaded paths
+        under "pulled" and the paths left unchanged under "skipped", both relative to
+        target_path.
         """
         check_local_paths(target_path)
         # An archive inside source_path would be compressed into itself, so it is
@@ -435,6 +449,8 @@ class FirecrestFilesystemToolsMixin:
         )
         self._use_direct_transfer_limit(system_name)
 
+        pulled: list[str] = []
+        skipped: list[str] = []
         with tempfile.TemporaryDirectory() as tmp:
             arch_local = pathlib.Path(tmp, name)
             with self._remote_temp_file(system_name, arch_remote, account):
@@ -458,17 +474,10 @@ class FirecrestFilesystemToolsMixin:
             # would create target_path.
             os.makedirs(target_path, exist_ok=True)
             with tarfile.open(arch_local) as tar:
-                files_to_pull = [
-                    f
-                    for f in tar.getmembers()
-                    if not pathlib.Path(target_path, f.name).exists()
-                ]
                 tar.extractall(
-                    target_path,
-                    filter=contents_filter(source_path),
-                    members=files_to_pull,
+                    target_path, filter=contents_filter(source_path, pulled, skipped)
                 )
-        return sorted(os.listdir(target_path))
+        return {"pulled": sorted(pulled), "skipped": sorted(skipped)}
 
     @tool()
     def push(
@@ -489,9 +498,7 @@ class FirecrestFilesystemToolsMixin:
         """Upload the contents of a local directory into a remote directory, which is
         created if it doesn't exist. Only regular files and directories are uploaded:
         symbolic links and special files are left out, and so are protected local
-        paths, such as .git or the config file, so the server's working directory can
-        be uploaded. Returns the uploaded paths under "uploaded" and the protected
-        paths that were left out under "skipped", both relative to target_path.
+        paths, such as .git or the config file. Returns "pulled" and "skipped" lists.
         """
         check_local_paths(source_path)
         account = load_cluster_config().checked_transfer(account, target_path)
@@ -505,6 +512,7 @@ class FirecrestFilesystemToolsMixin:
         def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
             # Links are dropped rather than followed.
             if not (info.isfile() or info.isdir()):
+                skipped.append(info.name)
                 return None
             # source_path being allowed doesn't make everything in it allowed: it
             # may contain a protected path, such as .git or the token file. Those
