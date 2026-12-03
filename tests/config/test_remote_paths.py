@@ -3,14 +3,15 @@
 import pytest
 from fastmcp.exceptions import ToolError
 
-from firecrest_mcp.config import load_cluster_config
+from firecrest_mcp import settings
+from firecrest_mcp.config import load_config
 
 # Unless a test writes its own config, the paths below are checked against the
 # default CONFIG in conftest.py.
 
 
 def check_remote_paths(*paths: str | None) -> None:
-    load_cluster_config().check_remote_paths(*paths)
+    load_config().check_remote_paths(*paths)
 
 
 @pytest.mark.parametrize(
@@ -75,10 +76,22 @@ def test_dots_inside_names_allowed(config):
 
 
 def test_other_special_characters_allowed(config):
-    """Spaces, double quotes and other shell characters stay inside FirecREST's
-    single quotes, so they are allowed."""
+    """Characters such as "*", "#" and "{" don't run commands in FirecREST's transfer
+    job scripts, so they are allowed."""
     config()
-    check_remote_paths('/scratch/project_1/a b "c" $(d) ;&|')
+    check_remote_paths("/scratch/project_1/a*b#c{d}e[f]g?h!i%j+k,l=m@n")
+
+
+@pytest.mark.parametrize(
+    "char", [" ", '"', "\\", ";", "&", "|", "<", ">", "(", ")", "$", "`"]
+)
+def test_shell_characters_rejected(config, char):
+    """Shell characters are refused, because FirecREST releases up to 2.6.2 put the
+    path of a large download into a transfer job script without quotes, and that of a
+    large upload in double quotes."""
+    config()
+    with pytest.raises(ToolError, match="must not contain"):
+        check_remote_paths(f"/scratch/project_1/a{char}b")
 
 
 @pytest.mark.parametrize(
@@ -129,6 +142,6 @@ def test_lumi_project_alias(config, entry, path):
 def test_project_alias_only_on_lumi(config, monkeypatch):
     """Other clusters have no aliases."""
     config('[roihu]\nremote_paths = ["/project/project_1"]\n')
-    monkeypatch.setenv("FIRECREST_URL", "https://api.roihu.csc.fi/v1")
+    monkeypatch.setattr(settings, "firecrest_url", "https://api.roihu.csc.fi/v1")
     with pytest.raises(ToolError, match="is not in remote_paths"):
         check_remote_paths("/projappl/project_1/x")

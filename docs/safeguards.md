@@ -8,10 +8,11 @@ them read.
 
 ## Token
 
-The server reads the token from `~/.firecrest-token`, or from `FIRECREST_TOKEN_PATH`, on
-every request. Like ssh with a private key, it refuses the file if anyone but the user
-can access it. It also refuses an empty or expired token. It checks only the token's
-`exp` claim, not its signature. FirecREST checks the token itself.
+The server reads the token from `~/.firecrest-token`, or from the file that
+`--token-file` names, on every request. Like ssh with a private key, it refuses the
+file if anyone but the user can access it. It also refuses an empty or expired token.
+It checks only the token's `exp` claim, not its signature. FirecREST checks the token
+itself.
 
 ## Tools
 
@@ -44,30 +45,42 @@ allow is denied. The server for a cluster reads only that cluster's table, so it
 applies another cluster's lists, and a mistake in another table doesn't affect it.
 `local_paths` is a top-level list that applies to all clusters.
 
-The `config` tool returns the parts of the file that its server applies, `local_paths`
-and the cluster's table, with every key and an empty list or null for a missing one. It
-fails with the same error as the other tools when the file is missing or invalid.
+The `show_config` tool returns the parts of the file that its server applies,
+`local_paths` and the cluster's table, with every key and an empty list or null for a
+missing one. It fails with the same error as the other tools when the file is missing
+or invalid.
 
 ## Local paths
 
-`upload`, `download`, `push`, `pull`, and `submit` with `script_local_path` take a path
-on the workstation. It must be an entry of `local_paths` or lie below one. Paths are
-compared by whole components, so `data_old` is not under `data`. Wildcards in the
-entries are not expanded. The server checks where the path really leads, so a symlink
-or `..` can't reach outside `local_paths`. Relative paths start from the project
-directory. An empty entry is a config error, so the whole project directory must be
-written as `.`.
+`upload`, `download`, and `submit` with `script_local_path` take a path on the
+workstation. It must be an entry of `local_paths` or lie below one. Paths are compared
+by whole components, so `data_old` is not under `data`. Wildcards in the entries are
+not expanded. The server checks where the path really leads, so a symlink or `..` can't
+reach outside `local_paths`. The check holds when the tool is called. A link that
+replaces a directory in the path afterwards, while a transfer runs, is followed.
+Relative paths start from the project directory. An empty entry is a config error, so
+the whole project directory must be written as `.`.
 
-Overwriting some files on the workstation with `download` could widen what the agent may
-do or make it run commands, while `upload` could send the token to the cluster. The
-server refuses these paths even if `local_paths` allows them:
+An entry must not contain a symlink, because changing the link would change which
+directory `local_paths` allows. The error names the entry's real path, which can be
+listed instead. Paths below it can still be given through the link.
 
-- the config file `.firecrest-mcp.toml`,
-- `.mcp.json`, `.claude/` and `.git/` in the project directory,
-- the token file.
+Overwriting the config file with `download` would widen what the tools may do, and
+`upload` could send the token to the cluster. Writing into `.git/` could replace your
+repository or add a hook that git runs. The server refuses these paths even if
+`local_paths` allows them:
 
-`push` leaves these paths, and symbolic links, out of the directory it uploads.
-`pull` never overwrites a file that already exists on the workstation.
+- the config file `.firecrest-mcp.toml`, and the file that `--config` names if it is
+  given,
+- the token file,
+- `.git/` in the project directory.
+
+It also refuses a hard link to one of them and, on a file system that ignores case,
+another spelling of one that exists.
+
+`push` leaves these paths, and symbolic links, out of the directory it uploads. `pull`
+leaves them out of the directory it downloads into, and never overwrites a file that
+already exists on the workstation.
 
 ## System names and job IDs
 
@@ -83,6 +96,10 @@ All file, transfer and job tools that take a path on the cluster check it:
 - The path must be absolute and must not contain a `..` component, a single quote or a
   control character. FirecREST puts paths into shell commands in single quotes, so a
   quote would end the path.
+- The path must not contain a space or any of `"\;&|<>()$` and the backtick. FirecREST
+  releases up to 2.6.2 put the path of a large download into a transfer job script
+  without quotes, and that of a large upload in double quotes, where these characters
+  could run commands.
 - The path must be an entry of `remote_paths` or lie below one, compared by whole
   components and without wildcards, as local paths are.
 - LUMI's `/project` and `/projappl` count as the same directory, so either name in the
@@ -126,6 +143,18 @@ user's own jobs only (`allusers=False`) and drops jobs that don't belong to the 
 `job_metadata`, `cancel_job` and `attach_to_job` refuse a job ID that belongs to someone
 else. The user's name comes from `userinfo` and is cached for three minutes.
 
+`job_metadata`, `cancel_job` and `attach_to_job` also refuse the user's own job if its
+account isn't in `accounts`, or if FirecREST reports it without an account. For a job
+array, every task must be under a listed account. `job_metadata` returns the job's
+script, which shows another project's commands and data paths. A result of
+`job_metadata` is cached for a minute, so a change to `accounts` can take that long to
+apply to it.
+
+`job_info` is not limited to `accounts`. It lists all of the user's jobs, with their
+working directories, job names and the names of their steps. An `srun` step is named
+after the program it runs unless the script names it, so the agent can see which
+programs another project's jobs run, but not their arguments or data.
+
 ## Limitations
 
 The safeguards above don't stop the agent from doing the following, so take them into
@@ -137,11 +166,11 @@ account before giving it a token:
 - **Editing `.firecrest-mcp.toml` with its own file tools**, which would undo every
   safeguard above. The server's instructions tell the agent not to, but only the
   agent's own permission settings can stop it. The
-  [README](../README.md#agent-permissions) has an example for Claude Code.
-- Sending any file in `local_paths` to the cluster. Only `.firecrest-mcp.toml`,
-  `.mcp.json`, `.claude/`, `.git/` and the token file are protected.
-- Creating a protected path that doesn't exist yet, such as `.mcp.json` or `.claude/`,
-  with `pull` into the project directory.
+  [README](../README.md#agent-permissions) has an example for Claude Code. An agent in
+  a container can't reach a config outside the project that the server reads with
+  `--config`, as [Connecting over HTTP](http.md) describes.
+- Sending any file in `local_paths` to the cluster, or overwriting one with
+  `download`. Only the config files, the token file and `.git/` are protected.
 - Following a symlink on the cluster from inside `remote_paths` to outside it.
 - Reading anything a job writes to an allowed directory.
 - Starting transfer jobs in FirecREST's transfer partition (`interactive` on LUMI and

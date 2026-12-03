@@ -9,17 +9,14 @@ import tarfile
 import tempfile
 import uuid
 from collections.abc import Generator
+from stat import S_ISDIR
 from typing import Annotated
 
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import tool
 from firecrest.v2 import Firecrest
 
-from firecrest_mcp.config import (
-    check_local_paths,
-    is_protected_local_path,
-    load_cluster_config,
-)
+from firecrest_mcp.config import is_protected_local_path, load_config
 from firecrest_mcp.tools.params import (
     Blocking,
     Compression,
@@ -34,9 +31,10 @@ def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
     """Return a tarfile extraction filter for an archive that FirecREST's compress
     made of source_path. Its entries start with the directory's name, which the
     filter removes, so the contents are extracted without the directory itself. An
-    entry whose path already exists in the destination is left out, so local files
-    are never overwritten, and its path is added to skipped. The other entries are
-    checked with tarfile's "data" filter, and their paths are added to pulled."""
+    entry whose path is protected or already exists in the destination is left out,
+    so local files are never overwritten, and its path is added to skipped. The
+    other entries are checked with tarfile's "data" filter, and their paths are added
+    to pulled."""
     top = posixpath.basename(posixpath.normpath(source_path))
     prefix = top + "/"
 
@@ -49,8 +47,13 @@ def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
             member = member.replace(
                 linkname=member.linkname.removeprefix(prefix), deep=False
             )
-        # lexists, as tarfile would write a file through a dangling symbolic link.
         local = os.path.join(dest, member.name)
+        # The destination being allowed doesn't make everything in it allowed: a
+        # new file in .git, such as a hook, would run commands.
+        if is_protected_local_path(local):
+            skipped.append(member.name)
+            return None
+        # lexists, as tarfile would write a file through a dangling symbolic link.
         if os.path.lexists(local):
             # An existing directory is no conflict: the entries in it are checked
             # on their own.
@@ -108,7 +111,7 @@ class FirecrestFilesystemToolsMixin:
         ] = False,
     ) -> list[dict]:
         """Returns a list of files in a directory."""
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         return self.client.list_files(
             system_name,
             path=path,
@@ -125,10 +128,10 @@ class FirecrestFilesystemToolsMixin:
         first_lines: Annotated[int | None, "return only the first N lines"] = None,
         last_lines: Annotated[int | None, "return only the last N lines"] = None,
     ) -> str:
-        """Read a text file: the whole file (up to 5 MB), or only its first or last
-        lines.
+        """Read a text file: the whole file, up to the system's max_ops_file_size from
+        the systems tool, or only its first or last lines.
         """
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         if first_lines is not None and last_lines is not None:
             raise ToolError("Give at most one of first_lines and last_lines.")
         if first_lines is not None:
@@ -144,7 +147,7 @@ class FirecrestFilesystemToolsMixin:
     @tool()
     def checksum(self, system_name: SystemName, path: RemotePath) -> dict:
         """Calculate the SHA256 (256-bit) checksum of a specified file."""
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         return self.client.checksum(system_name, path=path)
 
     @tool()
@@ -155,7 +158,7 @@ class FirecrestFilesystemToolsMixin:
         mode: Annotated[str, "a numeric mode, as for chmod, e.g. 750"],
     ) -> dict:
         """Changes the file mod bits of a given file according to the specified mode."""
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         # FirecREST puts the mode into a shell command without escaping it, so only
         # an octal number is passed on.
         if not re.fullmatch("[0-7]{3,4}", mode):
@@ -172,9 +175,9 @@ class FirecrestFilesystemToolsMixin:
         """Change the group of a file, e.g. to share it with a project. Its owner is
         not changed.
         """
-        cluster = load_cluster_config()
-        cluster.check_remote_paths(path)
-        cluster.check_group(group)
+        config = load_config()
+        config.check_remote_paths(path)
+        config.check_group(group)
         # An empty owner leaves the owner as it is.
         return self.client.chown(system_name, path=path, owner="", group=group)
 
@@ -189,7 +192,7 @@ class FirecrestFilesystemToolsMixin:
         system's filesystem. The result follows:
         https://docs.python.org/3/library/os.html#os.stat_result.
         """
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         return self.client.stat(system_name, path=path, dereference=dereference)
 
     @tool()
@@ -200,7 +203,7 @@ class FirecrestFilesystemToolsMixin:
         link_path: Annotated[str, "the absolute path of the new link"],
     ) -> dict:
         """Create a symbolic link."""
-        load_cluster_config().check_remote_paths(source_path, link_path)
+        load_config().check_remote_paths(source_path, link_path)
         return self.client.symlink(
             system_name, source_path=source_path, link_path=link_path
         )
@@ -213,7 +216,7 @@ class FirecrestFilesystemToolsMixin:
         create_parents: Annotated[bool, "create missing parent directories"] = False,
     ) -> dict:
         """Create a directory."""
-        load_cluster_config().check_remote_paths(path)
+        load_config().check_remote_paths(path)
         return self.client.mkdir(system_name, path=path, create_parents=create_parents)
 
     @tool()
@@ -226,12 +229,13 @@ class FirecrestFilesystemToolsMixin:
         blocking: Blocking = True,
         timeout: Timeout = None,
     ) -> dict:
-        """Rename/move a file, directory, or symlink at the source_path to the
-        target_path on system_name’s filesystem. This operation runs in a job.
+        """Move or rename a file, directory or symlink from source_path to target_path.
+        The move runs in a transfer job, and the tool returns the job's information.
+        Unless blocking is false, the tool call doesn't finish until the job has
+        succeeded, including the job's time in the Slurm queue. If blocking is false,
+        the call finishes as soon as the job is submitted.
         """
-        account = load_cluster_config().checked_transfer(
-            account, source_path, target_path
-        )
+        account = load_config().checked_transfer(account, source_path, target_path)
         return self.client.mv(
             system_name,
             source_path=source_path,
@@ -250,14 +254,20 @@ class FirecrestFilesystemToolsMixin:
         dereference: Annotated[bool, "follow symbolic links"] = False,
         compression: Compression = "gzip",
         account: TransferAccount = None,
-        blocking: Blocking = True,
     ) -> None:
-        """Compress a directory or file."""
-        account = load_cluster_config().checked_transfer(
-            account, source_path, target_path
-        )
+        """Compress a directory or file. FirecREST compresses it directly, or in a
+        transfer job if that takes longer than the time limit that the systems tool
+        shows as ssh.timeout.commandExecution. The tool call doesn't finish until the
+        archive is complete, including a transfer job's time in the Slurm queue.
+        """
+        account = load_config().checked_transfer(account, source_path, target_path)
         # match_pattern is left out: FirecREST puts it into a shell command without
         # escaping it.
+        # pyfirecrest 3.10.0 starts the transfer job only when the direct request
+        # returns 408. FirecREST 2.6.0 and later return 504, so on those versions a
+        # compression over the time limit fails instead. pyfirecrest's commit 031566d
+        # accepts both, and tests/test_pyfirecrest_timeout.py fails once a release
+        # with it is installed.
         self.client.compress(
             system_name,
             source_path=source_path,
@@ -265,7 +275,10 @@ class FirecrestFilesystemToolsMixin:
             dereference=dereference,
             compression=compression,
             account=account,
-            blocking=blocking,
+            # If the direct request times out, pyfirecrest starts a transfer job but
+            # returns None instead of the job. Without waiting, the agent couldn't
+            # follow the job.
+            blocking=True,
         )
 
     @tool()
@@ -276,19 +289,23 @@ class FirecrestFilesystemToolsMixin:
         target_path: Annotated[str, "the absolute path of the target directory"],
         compression: Compression = "gzip",
         account: TransferAccount = None,
-        blocking: Blocking = True,
     ) -> None:
-        """Extract compressed archives."""
-        account = load_cluster_config().checked_transfer(
-            account, source_path, target_path
-        )
+        """Extract a compressed archive. FirecREST extracts it directly, or in a
+        transfer job if that takes longer than the time limit that the systems tool
+        shows as ssh.timeout.commandExecution. The tool call doesn't finish until the
+        files are extracted, including a transfer job's time in the Slurm queue.
+        """
+        account = load_config().checked_transfer(account, source_path, target_path)
+        # An extraction over the time limit fails on FirecREST 2.6.0 and later, as in
+        # compress.
         self.client.extract(
             system_name,
             source_path=source_path,
             target_path=target_path,
             compression=compression,
             account=account,
-            blocking=blocking,
+            # pyfirecrest returns None instead of the transfer job, as in compress.
+            blocking=True,
         )
 
     @tool()
@@ -302,12 +319,13 @@ class FirecrestFilesystemToolsMixin:
         account: TransferAccount = None,
         timeout: Timeout = None,
     ) -> dict:
-        """Copy a file or a directory with its contents from source_path to
-        target_path, replacing an existing target. This operation runs in a job.
+        """Copy a file or a directory with its contents from source_path to target_path,
+        replacing an existing target. The copy runs in a transfer job, and the tool
+        returns the job's information. Unless blocking is false, the tool call doesn't
+        finish until the job has succeeded, including the job's time in the Slurm queue.
+        If blocking is false, the call finishes as soon as the job is submitted.
         """
-        account = load_cluster_config().checked_transfer(
-            account, source_path, target_path
-        )
+        account = load_config().checked_transfer(account, source_path, target_path)
         return self.client.cp(
             system_name,
             source_path=source_path,
@@ -323,14 +341,33 @@ class FirecrestFilesystemToolsMixin:
         self,
         system_name: SystemName,
         path: RemotePath,
+        recursive: Annotated[
+            bool, "must be true to delete a directory, which deletes everything in it"
+        ] = False,
         account: TransferAccount = None,
         blocking: Blocking = True,
         timeout: Timeout = None,
     ) -> dict | None:
-        """Delete a file. FirecREST first tries to delete it directly, and if that
-        times out, it deletes it in a transfer job.
+        """Delete a file, or a directory with everything in it if recursive is true.
+        FirecREST deletes it directly, or in a transfer job if that takes longer than
+        the time limit that the systems tool shows as ssh.timeout.commandExecution. The
+        tool returns None for a direct delete and the transfer job's information for a
+        transfer job. Unless blocking is false, the tool call doesn't finish until a
+        transfer job has succeeded, including the job's time in the Slurm queue. If
+        blocking is false, the call finishes as soon as the job is submitted.
         """
-        account = load_cluster_config().checked_transfer(account, path)
+        account = load_config().checked_transfer(account, path)
+        # FirecREST always deletes a directory with everything in it, so a directory
+        # needs recursive=True. With dereference=False, a symlink counts as a file,
+        # and rm deletes the link, not what it points to.
+        file_stat = self.client.stat(system_name, path=path, dereference=False)
+        if S_ISDIR(file_stat["mode"]) and not recursive:
+            raise ToolError(
+                f"{path!r} is a directory. Pass recursive=True to delete it with"
+                " everything in it."
+            )
+        # A delete over the time limit fails on FirecREST 2.6.0 and later, as in
+        # compress.
         return self.client.rm(
             system_name,
             path=path,
@@ -363,14 +400,13 @@ class FirecrestFilesystemToolsMixin:
         # empty file name would make the directory itself the target.
         if filename == "" or "/" in filename:
             raise ToolError(f"Filename {filename!r} must not be empty or contain '/'.")
-        check_local_paths(local_file)
-        account = load_cluster_config().checked_transfer(
-            account, posixpath.join(directory, filename)
-        )
+        config = load_config()
+        real_local_file = config.checked_local_path(local_file)
+        account = config.checked_transfer(account, posixpath.join(directory, filename))
         self._use_direct_transfer_limit(system_name)
         transfer = self.client.upload(
             system_name,
-            local_file=local_file,
+            local_file=real_local_file,
             directory=directory,
             filename=filename,
             account=account,
@@ -403,18 +439,23 @@ class FirecrestFilesystemToolsMixin:
         None is returned. A larger file is moved by a transfer job, and the job's
         information is returned.
         """
-        check_local_paths(target_path)
-        account = load_cluster_config().checked_transfer(account, source_path)
+        config = load_config()
+        real_target_path = config.checked_local_path(target_path)
+        account = config.checked_transfer(account, source_path)
         self._use_direct_transfer_limit(system_name)
         transfer = self.client.download(
             system_name,
             source_path=source_path,
-            target_path=target_path,
+            target_path=real_target_path,
             account=account,
+            # With False, pyfirecrest leaves the transfer of a file too large for a
+            # direct transfer unfinished, as in upload.
             blocking=True,
         )
         if transfer is None:
             return None
+        # Only the job. The transfer directives hold a signed URL, which nothing here
+        # uses.
         return transfer.transfer_data["transferJob"]
 
     @tool()
@@ -434,19 +475,19 @@ class FirecrestFilesystemToolsMixin:
         account: TransferAccount = None,
     ) -> dict[str, list[str]]:
         """Download the contents of a remote directory into a local directory. Paths
-        that already exist locally are left unchanged. Returns the downloaded paths
+        that already exist locally are left unchanged, and protected local paths,
+        such as .git or the config file, are left out. Returns the downloaded paths
         under "pulled" and the paths left unchanged under "skipped", both relative to
         target_path.
         """
-        check_local_paths(target_path)
+        config = load_config()
+        real_target_path = config.checked_local_path(target_path)
         # An archive inside source_path would be compressed into itself, so it is
         # written next to source_path, which must be allowed too.
         name = f".fc_pull_{uuid.uuid4()}.tar.gz"
         parent = posixpath.dirname(posixpath.normpath(source_path))
         arch_remote = posixpath.join(parent, name)
-        account = load_cluster_config().checked_transfer(
-            account, source_path, arch_remote
-        )
+        account = config.checked_transfer(account, source_path, arch_remote)
         self._use_direct_transfer_limit(system_name)
 
         pulled: list[str] = []
@@ -472,10 +513,11 @@ class FirecrestFilesystemToolsMixin:
                 )
             # An empty directory's archive has no entry left to extract, which
             # would create target_path.
-            os.makedirs(target_path, exist_ok=True)
+            os.makedirs(real_target_path, exist_ok=True)
             with tarfile.open(arch_local) as tar:
                 tar.extractall(
-                    target_path, filter=contents_filter(source_path, pulled, skipped)
+                    real_target_path,
+                    filter=contents_filter(source_path, pulled, skipped),
                 )
         return {"pulled": sorted(pulled), "skipped": sorted(skipped)}
 
@@ -498,12 +540,14 @@ class FirecrestFilesystemToolsMixin:
         """Upload the contents of a local directory into a remote directory, which is
         created if it doesn't exist. Only regular files and directories are uploaded:
         symbolic links and special files are left out, and so are protected local
-        paths, such as .git or the config file. Returns "pulled" and "skipped" lists.
+        paths, such as .git or the config file. Returns the uploaded paths under
+        "uploaded" and the paths that were left out under "skipped", both relative to
+        target_path.
         """
-        check_local_paths(source_path)
-        account = load_cluster_config().checked_transfer(account, target_path)
+        config = load_config()
+        root = config.checked_local_path(source_path)
+        account = config.checked_transfer(account, target_path)
 
-        root = pathlib.Path(source_path).resolve()
         if not root.is_dir():
             raise ToolError(f"Local path {source_path!r} is not a directory.")
         added = []

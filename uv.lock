@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -545,11 +545,13 @@ wheels = [
 
 [[package]]
 name = "firecrest-mcp"
-version = "0.1.0"
+version = "0.5.0"
 source = { editable = "." }
 dependencies = [
     { name = "cachetools" },
     { name = "fastmcp" },
+    { name = "httpx" },
+    { name = "mcp-types" },
     { name = "pydantic" },
     { name = "pyfirecrest" },
     { name = "pyjwt" },
@@ -565,8 +567,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cachetools" },
+    { name = "cachetools", specifier = ">=7,<8" },
     { name = "fastmcp", specifier = ">=4.0.5" },
+    { name = "httpx", specifier = ">=0.28.1" },
+    { name = "mcp-types", specifier = ">=2.2.0" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pyfirecrest", specifier = ">=3.10.0" },
     { name = "pyjwt", specifier = ">=2" },

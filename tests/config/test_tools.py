@@ -7,6 +7,7 @@ import asyncio
 import io
 import posixpath
 import tarfile
+from pathlib import Path
 from unittest.mock import DEFAULT
 
 import pytest
@@ -15,6 +16,7 @@ from fastmcp.decorators import get_fastmcp_meta
 from fastmcp.exceptions import ToolError
 from firecrest.v2 import ExternalDownload, ExternalUpload
 
+from firecrest_mcp.tools.clientless import show_config
 from firecrest_mcp.tools.compute import FirecrestComputeToolsMixin
 from firecrest_mcp.tools.filesystem import FirecrestFilesystemToolsMixin
 from firecrest_mcp.tools.status import FirecrestStatusToolsMixin
@@ -27,8 +29,9 @@ DENIED_LOCAL_PATH = "x"
 
 # What the mock client's userinfo returns.
 MOCK_USERINFO = {"user": {"name": "me"}}
-# A job of that user. The job tools refuse a job of anyone else.
-MOCK_OWN_JOB = {"jobId": "1", "user": "me"}
+# A job of that user under an account in the default config. The job tools refuse a
+# job of anyone else, and all but job_info a job under another account.
+MOCK_OWN_JOB = {"jobId": "1", "user": "me", "account": "project_1"}
 
 # What the mock client returns for each tool. A tool that is not listed returns an
 # empty dict. None means that the client returns nothing.
@@ -42,6 +45,8 @@ MOCK_CLIENT_RESULTS = {
     "compress": None,
     "extract": None,
     "rm": None,
+    # A regular file, which rm deletes without recursive.
+    "stat": {"mode": 0o100644},
     "upload": None,
     "download": ExternalDownload(
         client=None,
@@ -76,19 +81,24 @@ TOOLS_RESTRICTED = [
     ("pull", ["source_path"], ["target_path"], {}),
     ("submit", ["working_dir", "script_remote_path"], [], {}),
     ("submit", ["working_dir"], ["script_local_path"], {}),
+    (
+        "attach_to_job",
+        ["output_path"],
+        [],
+        {"jobid": MOCK_OWN_JOB["jobId"], "command": "hostname"},
+    ),
+    ("job_metadata", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
+    ("cancel_job", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
 ]
 
 # Tools with no argument that the config restricts, with the same fields as
-# TOOLS_RESTRICTED. test_every_tool_is_listed fails for a tool in neither list.
+# TOOLS_RESTRICTED. test_every_mixin_tool_is_listed fails for a tool in neither list.
 TOOLS_NOT_RESTRICTED = [
     ("systems", [], [], {}),
     ("partitions", [], [], {}),
     ("reservations", [], [], {}),
     ("userinfo", [], [], {}),
     ("job_info", [], [], {}),
-    ("job_metadata", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
-    ("cancel_job", [], [], {"jobid": MOCK_OWN_JOB["jobId"]}),
-    ("attach_to_job", [], [], {"jobid": MOCK_OWN_JOB["jobId"], "command": "hostname"}),
 ]
 
 # Every tool. submit is listed twice, once for each kind of script path.
@@ -121,6 +131,16 @@ def restricted_tool(name):
         if tool[0] == name:
             return tool
     raise ValueError(f"{name} is not in TOOLS_RESTRICTED")
+
+
+TRANSFER_TOOLS = [restricted_tool("upload"), restricted_tool("download")]
+
+# Tools that always wait for their transfer job, if one runs, and have no blocking
+# argument.
+WAITING_TOOLS = TRANSFER_TOOLS + [
+    restricted_tool("compress"),
+    restricted_tool("extract"),
+]
 
 
 # The tools with a mock FirecREST client, so no real system is contacted. The mock
@@ -173,11 +193,14 @@ def download_archive(top, files, links=None):
 
 
 @pytest.fixture
-def tools(config, tmp_path, mock_client):
+def tools(config, tmp_path, mock_client, request):
     """Tools with the default config and an allowed local directory. The allowed
-    local path is a directory, so that push can upload it."""
+    local path is a directory too, so that push can upload it, except for
+    home_with_decoy, which writes a file there."""
     config()
-    (tmp_path / ALLOWED_LOCAL_PATH).mkdir(parents=True)
+    (tmp_path / "data").mkdir()
+    if "home_with_decoy" not in request.fixturenames:
+        (tmp_path / ALLOWED_LOCAL_PATH).mkdir()
     return Tools(mock_client)
 
 
@@ -198,18 +221,18 @@ def call(tools, name, remote_args, local_args, other_args, **overrides):
     return getattr(tools, name)("lumi", **arguments)
 
 
-def call_through_mcp(tools, name, arguments):
+def call_through_mcp(tool, arguments):
     """Call a tool the way an agent does: an MCP client sends the arguments to a
     FastMCP server. FastMCP checks them against the tool's parameter types and turns
     the tool's result into a response, which a direct call skips. If either step or
     the tool fails, this raises a ToolError."""
     server = FastMCP("test")
-    server.add_tool(getattr(tools, name))
+    server.add_tool(tool)
 
     # The client is async, so the call is put in a coroutine that asyncio runs.
     async def run():
         async with Client(server) as client:
-            return await client.call_tool(name, arguments)
+            return await client.call_tool(tool.__name__, arguments)
 
     return asyncio.run(run())
 
@@ -239,9 +262,10 @@ def ids(entries):
     return result
 
 
-def test_every_tool_is_listed():
-    """A new tool must be added to TOOLS_RESTRICTED or to TOOLS_NOT_RESTRICTED. The
-    tools are listed as server.py registers them: every public method with @tool()."""
+def test_every_mixin_tool_is_listed():
+    """A new mixin tool must be added to TOOLS_RESTRICTED or to TOOLS_NOT_RESTRICTED.
+    The tools are listed as server.py registers them: every public method with @tool().
+    test_registered_tools in tests/test_server.py covers the clientless tools."""
 
     tools = set()
     for name in dir(Tools):
@@ -257,29 +281,17 @@ def test_every_tool_is_listed():
 
 
 @pytest.mark.parametrize(
-    ("name", "remote_args", "local_args", "other_args"),
-    TOOLS_RESTRICTED,
-    ids=ids(TOOLS_RESTRICTED),
-)
-def test_tool_with_allowed_arguments_calls_client(
-    tools, name, remote_args, local_args, other_args
-):
-    """Each tool calls the client when its arguments are allowed."""
-    call(tools, name, remote_args, local_args, other_args)
-    client_method(tools, name).assert_called_once()
-
-
-@pytest.mark.parametrize(
     ("name", "remote_args", "local_args", "other_args"), ALL_TOOLS, ids=ids(ALL_TOOLS)
 )
 def test_tool_works_through_fastmcp(tools, name, remote_args, local_args, other_args):
-    """Each tool can be called through FastMCP with its default arguments without an
-    error."""
+    """Each tool works when an agent calls it through FastMCP with arguments that
+    the default config allows."""
     arguments = arguments_with_default_paths(remote_args, local_args, other_args)
     # systems is the only tool without a system_name.
     if name != "systems":
         arguments["system_name"] = "lumi"
-    call_through_mcp(tools, name, arguments)
+    call_through_mcp(getattr(tools, name), arguments)
+    client_method(tools, name).assert_called_once()
 
 
 # A system name with which pyfirecrest's userinfo requests the URL of the view
@@ -300,7 +312,7 @@ def test_system_name_pattern(tools, name, arguments):
     refused before the client is called."""
     arguments["system_name"] = TRAVERSAL_SYSTEM_NAME
     with pytest.raises(ToolError, match="String should match pattern"):
-        call_through_mcp(tools, name, arguments)
+        call_through_mcp(getattr(tools, name), arguments)
     client_method(tools, name).assert_not_called()
 
 
@@ -310,7 +322,10 @@ def test_system_name_pattern(tools, name, arguments):
         ("job_info", {}),
         ("job_metadata", {}),
         ("cancel_job", {}),
-        ("attach_to_job", {"command": "hostname"}),
+        (
+            "attach_to_job",
+            {"command": "hostname", "output_path": ALLOWED_REMOTE_PATH},
+        ),
     ],
 )
 @pytest.mark.parametrize("jobid", ["../1", "1?x=", "1,2"])
@@ -320,7 +335,7 @@ def test_jobid_pattern(tools, name, arguments, jobid):
     arguments["system_name"] = "lumi"
     arguments["jobid"] = jobid
     with pytest.raises(ToolError, match="String should match pattern"):
-        call_through_mcp(tools, name, arguments)
+        call_through_mcp(getattr(tools, name), arguments)
     tools.client.job_info.assert_not_called()
     client_method(tools, name).assert_not_called()
 
@@ -431,21 +446,19 @@ TRANSFER_INFO = {
 def test_transfer_returns_only_the_job(tools, name, transfer, arguments):
     """upload and download return the transfer job without the signed URLs."""
     client_method(tools, name).return_value = transfer
-    result = call_through_mcp(tools, name, arguments)
+    result = call_through_mcp(getattr(tools, name), arguments)
     assert result.data == TRANSFER_JOB
 
 
 @pytest.mark.parametrize(
     ("name", "remote_args", "local_args", "other_args"),
-    [
-        ("upload", ["directory"], ["local_file"], {"filename": "f"}),
-        ("download", ["source_path"], ["target_path"], {}),
-    ],
-    ids=["upload", "download"],
+    WAITING_TOOLS,
+    ids=ids(WAITING_TOOLS),
 )
-def test_transfer_waits_for_the_data(tools, name, remote_args, local_args, other_args):
+def test_transfer_waits_for_the_job(tools, name, remote_args, local_args, other_args):
     """upload and download always wait for the transfer job, because only then is the
-    data moved."""
+    data moved. compress and extract always wait, because they can't return the job.
+    """
     call(tools, name, remote_args, local_args, other_args)
     assert client_method(tools, name).call_args.kwargs["blocking"] is True
     # The agent can't ask for a transfer that doesn't wait.
@@ -453,16 +466,13 @@ def test_transfer_waits_for_the_data(tools, name, remote_args, local_args, other
     arguments["system_name"] = "lumi"
     arguments["blocking"] = False
     with pytest.raises(ToolError, match="Unexpected keyword argument"):
-        call_through_mcp(tools, name, arguments)
+        call_through_mcp(getattr(tools, name), arguments)
 
 
 @pytest.mark.parametrize(
     ("name", "remote_args", "local_args", "other_args"),
-    [
-        ("upload", ["directory"], ["local_file"], {"filename": "f"}),
-        ("download", ["source_path"], ["target_path"], {}),
-    ],
-    ids=["upload", "download"],
+    TRANSFER_TOOLS,
+    ids=ids(TRANSFER_TOOLS),
 )
 def test_transfer_uses_system_direct_limit(
     tools, name, remote_args, local_args, other_args
@@ -471,6 +481,55 @@ def test_transfer_uses_system_direct_limit(
     that FirecREST reports for the system."""
     call(tools, name, remote_args, local_args, other_args)
     assert tools.client.MAX_DIRECT_UPLOAD_SIZE == 33554432
+
+
+@pytest.fixture
+def home_with_decoy(tools, tmp_path, monkeypatch):
+    """Tools whose home directory is the working directory, with "checked" in data/x
+    and "decoy" in ~/data/x, where open() finds "~/data/x" if it isn't expanded."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "data" / "x").write_text("checked")
+    (tmp_path / "~" / "data").mkdir(parents=True)
+    (tmp_path / "~" / "data" / "x").write_text("decoy")
+    return tools
+
+
+def test_tilde_upload_sends_checked_file(home_with_decoy):
+    """upload of a local path with "~" sends the file that the check allowed."""
+    sent = []
+
+    def read_local_file(system_name, **arguments):
+        sent.append(Path(arguments["local_file"]).read_text())
+
+    home_with_decoy.client.upload.side_effect = read_local_file
+    home_with_decoy.upload("lumi", "~/data/x", "/scratch/project_1", "f")
+    assert sent == ["checked"]
+
+
+def test_tilde_submit_sends_checked_script(home_with_decoy):
+    """submit of a local path with "~" sends the script that the check allowed."""
+    sent = []
+
+    def read_script(system_name, **arguments):
+        sent.append(Path(arguments["script_local_path"]).read_text())
+        return {}
+
+    home_with_decoy.client.submit.side_effect = read_script
+    home_with_decoy.submit("lumi", ALLOWED_REMOTE_PATH, script_local_path="~/data/x")
+    assert sent == ["checked"]
+
+
+def test_tilde_download_writes_checked_file(home_with_decoy, tmp_path):
+    """download to a local path with "~" writes the file that the check allowed."""
+
+    def write_target(system_name, **arguments):
+        Path(arguments["target_path"]).write_text("downloaded")
+        return MOCK_CLIENT_RESULTS["download"]
+
+    home_with_decoy.client.download.side_effect = write_target
+    home_with_decoy.download("lumi", ALLOWED_REMOTE_PATH, "~/data/x")
+    assert (tmp_path / "~" / "data" / "x").read_text() == "decoy"
+    assert (tmp_path / "data" / "x").read_text() == "downloaded"
 
 
 def submit(tools, script, **job_options):
@@ -557,7 +616,7 @@ def test_submit_needs_working_dir(tools):
     """submit refuses a job without a working directory, which FirecREST requires."""
     arguments = {"system_name": "lumi", "working_dir": None, "script_str": "x"}
     with pytest.raises(ToolError, match="working_dir"):
-        call_through_mcp(tools, "submit", arguments)
+        call_through_mcp(tools.submit, arguments)
     tools.client.submit.assert_not_called()
 
 
@@ -601,6 +660,17 @@ def test_read_file_first_and_last_lines(tools):
     with pytest.raises(ToolError, match="at most one"):
         tools.read_file("lumi", ALLOWED_REMOTE_PATH, first_lines=1, last_lines=1)
     assert not tools.client.method_calls
+
+
+def test_rm_directory_needs_recursive(tools):
+    """rm refuses a directory unless recursive is true, because FirecREST deletes it
+    with everything in it."""
+    tools.client.stat.return_value = {"mode": 0o040755}
+    with pytest.raises(ToolError, match="is a directory"):
+        tools.rm("lumi", ALLOWED_REMOTE_PATH)
+    tools.client.rm.assert_not_called()
+    tools.rm("lumi", ALLOWED_REMOTE_PATH, recursive=True)
+    tools.client.rm.assert_called_once()
 
 
 def test_chgrp_keeps_owner(tools):
@@ -680,6 +750,38 @@ def test_pull_keeps_existing_files(tools, tmp_path):
     assert not (tmp_path / ALLOWED_LOCAL_PATH / "missing").exists()
 
 
+def test_pull_skips_protected_paths(config, mock_client, tmp_path):
+    """pull into the working directory leaves out the protected paths in it, also
+    new files in an existing protected directory and protected files that don't
+    exist yet, and returns them under skipped."""
+    content = (
+        'local_paths = ["."]\n'
+        "[lumi]\n"
+        'remote_paths = ["/scratch/project_1"]\n'
+        'accounts = ["p"]\n'
+        'default_account = "p"\n'
+    )
+    config(content)
+    tools = Tools(mock_client)
+    (tmp_path / ".git").mkdir()
+    tools.client.download.side_effect = download_archive(
+        "x",
+        {
+            "a": b"a",
+            ".git/hooks/pre-commit": b"hook",
+            ".firecrest-mcp.toml": b"local_paths = ['/']",
+            "token": b"t",
+        },
+    )
+    assert tools.pull("lumi", ALLOWED_REMOTE_PATH, ".") == {
+        "pulled": ["a"],
+        "skipped": [".firecrest-mcp.toml", ".git/hooks/pre-commit", "token"],
+    }
+    assert not (tmp_path / ".git" / "hooks").exists()
+    assert (tmp_path / ".firecrest-mcp.toml").read_text() == content
+    assert not (tmp_path / "token").exists()
+
+
 def test_pull_empty_directory(tools, tmp_path):
     """pull of an empty directory creates the local directory."""
     assert tools.pull("lumi", ALLOWED_REMOTE_PATH, "data/new") == {
@@ -753,3 +855,44 @@ def test_archive_removal_error_after_success(tools, name):
     remote_args, local_args = restricted_tool(name)[1:3]
     with pytest.raises(RuntimeError, match="rm failed"):
         call(tools, name, remote_args, local_args, {})
+
+
+def test_show_config(config):
+    """show_config returns local_paths and this cluster's table with every key,
+    through FastMCP."""
+    config('local_paths = ["data"]\n[lumi]\naccounts = ["p"]\n[roihu]\n')
+    assert call_through_mcp(show_config, {}).data == {
+        "local_paths": ["data"],
+        "lumi": {
+            "remote_paths": [],
+            "accounts": ["p"],
+            "default_account": None,
+            "partitions": [],
+            "default_partition": None,
+            "reservations": [],
+            "groups": [],
+        },
+    }
+
+
+def test_show_config_rereads_file(config):
+    """show_config shows edits without a restart."""
+    config("[lumi]\n")
+    assert show_config()["lumi"]["accounts"] == []
+    config('[lumi]\naccounts = ["p"]\n')
+    assert show_config()["lumi"]["accounts"] == ["p"]
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        ("[roihu]\n", r"no \[lumi\] table"),
+        ("local_paths = 'data'\n[lumi]\n", "local_paths: Input should be a valid list"),
+    ],
+)
+def test_show_config_invalid(config, content, error):
+    """show_config fails with the same error as the other tools when the
+    cluster's table is missing or local_paths is invalid."""
+    config(content)
+    with pytest.raises(ToolError, match=error):
+        show_config()

@@ -1,13 +1,16 @@
 """Tools for Slurm jobs: submitting, querying, cancelling and attaching to them."""
 
+import re
+import shlex
 from typing import Annotated
 
 import cachetools.func
 from fastmcp.exceptions import ToolError
 from fastmcp.tools import tool
+from firecrest import UnexpectedStatusException
 from firecrest.v2 import Firecrest
 
-from firecrest_mcp.config import check_local_paths, load_cluster_config
+from firecrest_mcp.config import Config, load_config
 from firecrest_mcp.tools.params import JobId, SystemName
 
 # Seconds that _user_name keeps the user's name. The name changes only if the token
@@ -39,10 +42,14 @@ def own_jobs(
     return own
 
 
-def check_own_job(client: Firecrest, system_name: str, jobid: str) -> None:
-    """Raise a ToolError unless the job belongs to the user."""
+def check_job_allowed(
+    client: Firecrest, system_name: str, jobid: str, config: Config
+) -> None:
+    """Raise a ToolError unless the job belongs to the user and runs under one of the
+    config's accounts. For a job array, every task must."""
     jobs = client.job_info(system_name, jobid=jobid)
-    own_jobs(client, system_name, jobs, jobid)
+    for job in own_jobs(client, system_name, jobs, jobid):
+        config.check_job_account(jobid, job.get("account"))
 
 
 class FirecrestComputeToolsMixin:
@@ -79,12 +86,11 @@ class FirecrestComputeToolsMixin:
                 "Exactly one of script_str, script_local_path or script_remote_path"
                 " must be given."
             )
-        cluster = load_cluster_config()
-        cluster.check_remote_paths(working_dir, script_remote_path)
-        check_local_paths(script_local_path)
-        account, partition = cluster.checked_job_options(
-            account, partition, reservation
-        )
+        config = load_config()
+        config.check_remote_paths(working_dir, script_remote_path)
+        if script_local_path is not None:
+            script_local_path = str(config.checked_local_path(script_local_path))
+        account, partition = config.checked_job_options(account, partition, reservation)
         result = self.client.submit(
             system_name,
             working_dir=working_dir,
@@ -142,8 +148,10 @@ class FirecrestComputeToolsMixin:
         system_name: SystemName,
         jobid: JobId,
     ) -> list[dict]:
-        """Get the metadata of one of your jobs."""
-        check_own_job(self.client, system_name, jobid)
+        """Get the metadata of one of your jobs under an account that the config
+        allows.
+        """
+        check_job_allowed(self.client, system_name, jobid, load_config())
         return self.client.job_metadata(system_name, jobid=jobid)
 
     @tool()
@@ -152,8 +160,8 @@ class FirecrestComputeToolsMixin:
         system_name: SystemName,
         jobid: JobId,
     ) -> dict:
-        """Cancel one of your jobs."""
-        check_own_job(self.client, system_name, jobid)
+        """Cancel one of your jobs under an account that the config allows."""
+        check_job_allowed(self.client, system_name, jobid, load_config())
         result = self.client.cancel_job(system_name, jobid=jobid)
         # The cached job lists show the job in its state before the cancel.
         FirecrestComputeToolsMixin.job_info.cache_clear()
@@ -164,8 +172,60 @@ class FirecrestComputeToolsMixin:
         self,
         system_name: SystemName,
         jobid: JobId,
-        command: Annotated[str, "the command to be executed"],
+        command: Annotated[str, "the command to run, which bash runs in the job"],
+        output_path: Annotated[
+            str,
+            "the file on the system that gets the command's output and errors. It is"
+            " overwritten.",
+        ],
     ) -> dict:
-        """Run a command inside one of your running jobs."""
-        check_own_job(self.client, system_name, jobid)
-        return self.client.attach_to_job(system_name, jobid=jobid, command=command)
+        """Run a command inside one of your running jobs under an account that the
+        config allows, with its output written to output_path. The command gets
+        srun's default resources, such as one CPU, not the job's. FirecREST kills it
+        after the time limit that the systems tool shows as
+        ssh.timeout.commandExecution.
+        """
+        config = load_config()
+        config.check_remote_paths(output_path)
+        check_job_allowed(self.client, system_name, jobid, config)
+        # FirecREST runs "srun ... <command>" in a login node shell, which would run
+        # anything after a ";" itself. bash -c keeps the whole command in the job.
+        # srun forwards its stdin to the job, so a command that reads stdin gets
+        # /dev/null and not the SSH session's stdin.
+        shell_line = (
+            f"bash -c {shlex.quote(command)} > {shlex.quote(output_path)} 2>&1"
+            " < /dev/null"
+        )
+        try:
+            self.client.attach_to_job(system_name, jobid=jobid, command=shell_line)
+        except UnexpectedStatusException as error:
+            return attach_error_result(error, output_path)
+        return {"output_path": output_path, "status": "finished", "exit_status": 0}
+
+
+def attach_error_result(error: UnexpectedStatusException, output_path: str) -> dict:
+    """Return the result of an attached command that timed out or exited with an
+    error, whose output is in output_path. Re-raise any other error."""
+    response = error.responses[-1]
+    if response.status_code == 504:
+        return {
+            "output_path": output_path,
+            "status": "killed",
+            "note": "The command ran longer than FirecREST's time limit and was"
+            " killed. Submit longer work as a job.",
+        }
+    # FirecREST reports a nonzero exit as a 500 error with "exit_status:<N>" in its
+    # message.
+    if response.status_code == 500:
+        try:
+            message = response.json().get("message", "")
+        except ValueError:
+            message = ""
+        match = re.search(r"exit_status:(\d+)", message)
+        if match:
+            return {
+                "output_path": output_path,
+                "status": "finished",
+                "exit_status": int(match.group(1)),
+            }
+    raise error
