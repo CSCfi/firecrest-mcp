@@ -458,7 +458,16 @@ class FirecrestFilesystemToolsMixin:
             # would create target_path.
             os.makedirs(target_path, exist_ok=True)
             with tarfile.open(arch_local) as tar:
-                tar.extractall(target_path, filter=contents_filter(source_path))
+                files_to_pull = [
+                    f
+                    for f in tar.getmembers()
+                    if not pathlib.Path(target_path, f.name).exists()
+                ]
+                tar.extractall(
+                    target_path,
+                    filter=contents_filter(source_path),
+                    members=files_to_pull,
+                )
         return sorted(os.listdir(target_path))
 
     @tool()
