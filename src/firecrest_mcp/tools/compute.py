@@ -20,7 +20,7 @@ USER_NAME_TTL = 3 * 60
 # Seconds that job_info keeps a result. submit and cancel_job clear it, so only
 # changes made elsewhere, such as a job that finishes, can show late.
 JOB_INFO_TTL = 20
-# Seconds that job_metadata keeps a result. A job's metadata doesn't change.
+# Seconds that job_metadata keeps a result.
 JOB_METADATA_TTL = 60
 
 
