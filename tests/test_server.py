@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import platform
 from importlib.metadata import version
 from pathlib import Path
 from unittest.mock import Mock
@@ -202,7 +203,8 @@ def test_connect_timeout(server):
 
 
 def test_user_agent(server, monkeypatch):
-    """Requests to FirecREST name this server and its version in the User-Agent."""
+    """Requests to FirecREST name this server, its version and the OS in the
+    User-Agent."""
     sent = []
 
     def send(request, **kwargs):
@@ -214,7 +216,8 @@ def test_user_agent(server, monkeypatch):
     monkeypatch.setattr(client, "_auth_headers", lambda: {"Authorization": "Bearer t"})
     client.systems()
     assert sent[0].headers["User-Agent"] == (
-        f"firecrest-mcp/{version('firecrest-mcp')} python-httpx/{httpx.__version__}"
+        f"firecrest-mcp/{version('firecrest-mcp')} ({platform.system()})"
+        f" python-httpx/{httpx.__version__}"
     )
 
 

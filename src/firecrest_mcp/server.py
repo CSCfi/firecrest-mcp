@@ -2,6 +2,7 @@
 --firecrest-url.
 """
 
+import platform
 import sys
 from importlib.metadata import version
 from pathlib import Path
@@ -33,8 +34,12 @@ from firecrest_mcp.tools.status import FirecrestStatusToolsMixin
 CONNECT_TIMEOUT = 10
 
 # Lets FirecREST's logs tell this server's requests from those of other clients,
-# which send httpx's default "python-httpx/<version>".
-USER_AGENT = f"{PACKAGE_NAME}/{version(PACKAGE_NAME)} python-httpx/{httpx.__version__}"
+# which send httpx's default "python-httpx/<version>". The OS name, such as "Linux",
+# "Darwin" or "Windows", shows how many users run the server on each platform.
+USER_AGENT = (
+    f"{PACKAGE_NAME}/{version(PACKAGE_NAME)} ({platform.system()})"
+    f" python-httpx/{httpx.__version__}"
+)
 
 
 class FirecrestClientWrapper(
