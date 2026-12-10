@@ -37,6 +37,15 @@ chmod 600 ~/.firecrest-token
 nano ~/.firecrest-token   # or any text editor: paste the token and save
 ```
 
+On Windows, the file's access control list must grant access to no one but you, SYSTEM
+and Administrators. In PowerShell:
+
+```powershell
+New-Item $HOME\.firecrest-token
+icacls $HOME\.firecrest-token /inheritance:r /grant:r "${env:USERNAME}:F"
+notepad $HOME\.firecrest-token   # paste the token and save
+```
+
 Each local project you use with FirecREST gets its own config file,
 `.firecrest-mcp.toml`, which limits what the agent working in that project can do on the
 clusters. Download the example config into the project directory:
