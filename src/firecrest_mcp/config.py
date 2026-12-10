@@ -26,11 +26,11 @@ def _protected_local_paths() -> list[Path]:
     # runs, and one that reads the token file could copy the token. The project's
     # config file stays protected while --config names another, so that nothing
     # written there takes effect once the server runs without --config. Relative
-    # paths are relative to the working directory.
+    # paths are relative to the working directory. Every .git directory is
+    # protected too, by _is_protected, for nested repositories and submodules.
     paths = [
         settings.config_file,
         Path(settings.PROJECT_CONFIG_FILE),
-        Path(".git"),
         settings.token_file,
     ]
     return [path.resolve() for path in paths]
@@ -127,6 +127,10 @@ def _real_entry(entry: str) -> Path:
 
 def _is_protected(real: Path) -> bool:
     """Return whether a real path is a protected path or lies in one."""
+    # Any .git directory, also one that doesn't exist yet. casefold() catches
+    # another spelling on a file system that ignores case.
+    if any(part.casefold() == ".git" for part in real.parts):
+        return True
     protected = _protected_local_paths()
     if any(real.is_relative_to(p) for p in protected):
         return True
