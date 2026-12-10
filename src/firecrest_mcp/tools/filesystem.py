@@ -47,6 +47,12 @@ def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
             member = member.replace(
                 linkname=member.linkname.removeprefix(prefix), deep=False
             )
+            # Tar extraction goes in order real files then links
+            # so we can check if the link target is in pulled
+            # to see if it is safe to pull the link.
+            if member.linkname not in pulled:
+                skipped.append(member.name)
+                return None
         local = os.path.join(dest, member.name)
         # The destination being allowed doesn't make everything in it allowed: a
         # new file in .git, such as a hook, would run commands.
@@ -60,7 +66,11 @@ def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
             if not (member.isdir() and os.path.isdir(local)):
                 skipped.append(member.name)
             return None
-        member = tarfile.data_filter(member, dest)
+        try:
+            member = tarfile.data_filter(member, dest)
+        except tarfile.FilterError:
+            skipped.append(member.name)
+            return None
         pulled.append(member.name)
         return member
 
@@ -488,6 +498,11 @@ class FirecrestFilesystemToolsMixin:
         parent = posixpath.dirname(posixpath.normpath(source_path))
         arch_remote = posixpath.join(parent, name)
         account = config.checked_transfer(account, source_path, arch_remote)
+        if os.path.exists(real_target_path) and not os.path.isdir(real_target_path):
+            raise ToolError(f"Local path {target_path!r} is not a directory.")
+        source_stat = self.client.stat(system_name, path=source_path, dereference=True)
+        if not S_ISDIR(source_stat["mode"]):
+            raise ToolError(f"Remote path {source_path!r} is not a directory.")
         self._use_direct_transfer_limit(system_name)
 
         pulled: list[str] = []
@@ -542,7 +557,7 @@ class FirecrestFilesystemToolsMixin:
         symbolic links and special files are left out, and so are protected local
         paths, such as .git or the config file. Returns the uploaded paths under
         "uploaded" and the paths that were left out under "skipped", both relative to
-        target_path.
+        target_path. Overwrites files of the same name in the target.
         """
         config = load_config()
         root = config.checked_local_path(source_path)
@@ -554,7 +569,14 @@ class FirecrestFilesystemToolsMixin:
         skipped = []
 
         def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
-            # Links are dropped rather than followed.
+            # Links are added if the link target is added.
+            if info.islnk():
+                if info.linkname in added:
+                    added.append(info.name)
+                    return info
+                skipped.append(info.name)
+                return None
+            # Symbolic links and special files are dropped rather than followed.
             if not (info.isfile() or info.isdir()):
                 skipped.append(info.name)
                 return None

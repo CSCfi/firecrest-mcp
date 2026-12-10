@@ -118,6 +118,7 @@ lead outside it.
 | Argument | Tools | List |
 |---|---|---|
 | Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `push`, `pull`, `submit` | `accounts` |
+| The job's account | `job_metadata`, `cancel_job`, `attach_to_job` | `accounts` |
 | Partition, reservation | `submit` | `partitions`, `reservations` |
 | Group | `chgrp` | `groups` |
 

@@ -1,6 +1,6 @@
 """Tests for the tools with a mock client: that every tool checks its arguments, that
 every tool works when it is called through FastMCP, and the behaviour of submit,
-read_file, chgrp, upload, download, pull and push.
+read_file, chgrp, upload, download, pull, push and show_config.
 """
 
 import asyncio
@@ -161,6 +161,18 @@ class Tools(
         client.download.side_effect = download_archive(
             posixpath.basename(ALLOWED_REMOTE_PATH), {}
         )
+        # pull refuses a source that isn't a directory, while rm expects the regular
+        # file in MOCK_CLIENT_RESULTS. pull asks with dereference=True and rm with
+        # False, which gets the return value.
+        client.stat.side_effect = stat_directory_if_dereferenced
+
+
+def stat_directory_if_dereferenced(system_name, path, dereference=False):
+    """A side effect for the mock client's stat: a directory for a call with
+    dereference=True, as pull makes, and the mock's return value otherwise."""
+    if dereference:
+        return {"mode": 0o040755}
+    return DEFAULT
 
 
 def download_archive(top, files, links=None):
