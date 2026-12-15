@@ -56,7 +56,10 @@ One server process serves one cluster, chosen by `--firecrest-url`.
 - **Auth** (`auth.py`, tested in `tests/test_auth.py`): `TokenAuth.get_access_token`
   re-reads the token file on every request (so users can refresh it in place), refuses
   it if group/other permission bits are set, and checks the JWT `exp` without
-  verifying the signature.
+  verifying the signature. On Windows, `check_private_windows` refuses the file
+  instead if its ACL grants access to anyone but the user, SYSTEM and Administrators.
+  It uses pywin32 and has no tests. Its `sys.platform` check at the top keeps ty from
+  reporting the pywin32 imports as unresolved on other systems.
 - **Caching**: read-only status and job-query tools are wrapped in `ttl_cache` under
   `@tool()`. A tool that changes jobs calls `job_info.cache_clear()`, as `submit` and
   `cancel_job` do.
