@@ -76,8 +76,11 @@ repository or add a hook that git runs. The server refuses these paths even if
 - every directory named `.git`, in upper or lower case and at any depth, which covers
   nested repositories and submodules, even if the directory doesn't exist yet.
 
-It also refuses a hard link to one of them and, on a file system that ignores case,
-another spelling of one that exists.
+It also refuses a hard link to the config file or the token file and, on a file system
+that ignores case, another spelling of one that exists. A hard link to a file in
+`.git` isn't refused, because checking for one would mean comparing with every file
+there. The server's tools never create such a link, but through one made in another
+way they can read and overwrite that file.
 
 `push` leaves these paths, and symbolic links, out of the directory it uploads. `pull`
 leaves them out of the directory it downloads into, and never overwrites a file that
