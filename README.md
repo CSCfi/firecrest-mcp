@@ -139,9 +139,11 @@ tool, or you can set `default_account` in the config so that it doesn't have to.
 
 The `push` and `pull` tools copy a whole directory between `local_paths` and
 `remote_paths` through a temporary archive. `pull` writes its archive next to the remote
-directory, so that directory's parent must be in `remote_paths` too, and it leaves
-existing local files unchanged. `push` leaves out links, and both tools leave out
-protected local paths. Both tools return what they copied and what they skipped.
+directory, so that directory's parent must be in `remote_paths` too. `pull` leaves
+existing local files unchanged, but `push` overwrites remote files of the same name.
+`push` leaves out symbolic links, and `pull` leaves out those that point outside the
+directory. Both tools leave out protected local paths and return what they copied and
+what they skipped.
 
 The `groups` key lists the groups that the `chgrp` tool may set on a file. This lets the
 agent share a file you moved into a project directory with the project's members.
@@ -149,10 +151,10 @@ agent share a file you moved into a project directory with the project's members
 ### Risks
 
 **Don't list your home directory or other places with credentials, such as `~/.ssh`, in
-`local_paths`.** The server protects only its own config file, the token file and the
-project's `.git/`. It can't know where else you keep secrets or which files run code,
-so the agent can send anything else in `local_paths` to the cluster and overwrite it
-with `download`.
+`local_paths`.** The server protects only its own config file, the token file and
+every `.git` directory. It can't know where else you keep secrets or which files run
+code, so the agent can send anything else in `local_paths` to the cluster and overwrite
+it with `download`.
 
 **The `submit` tool doesn't check the job script.** Its commands run with all of your
 permissions, including outside `remote_paths`.

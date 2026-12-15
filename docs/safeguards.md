@@ -73,14 +73,16 @@ repository or add a hook that git runs. The server refuses these paths even if
 - the config file `.firecrest-mcp.toml`, and the file that `--config` names if it is
   given,
 - the token file,
-- `.git/` in the project directory.
+- every directory named `.git`, in upper or lower case and at any depth, which covers
+  nested repositories and submodules, even if the directory doesn't exist yet.
 
 It also refuses a hard link to one of them and, on a file system that ignores case,
 another spelling of one that exists.
 
 `push` leaves these paths, and symbolic links, out of the directory it uploads. `pull`
 leaves them out of the directory it downloads into, and never overwrites a file that
-already exists on the workstation.
+already exists on the workstation. It also leaves out a symbolic link that points
+outside the directory, and a file that is hard-linked to a file it left out.
 
 ## System names and job IDs
 
