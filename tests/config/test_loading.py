@@ -223,11 +223,14 @@ def test_local_symlink_resolved(local, tmp_path):
         load_config().checked_local_path("data/link/passwd")
 
 
-@pytest.mark.parametrize("path", [".firecrest-mcp.toml", "token", ".git/hooks/x"])
+@pytest.mark.parametrize(
+    "path",
+    [".firecrest-mcp.toml", "token", ".git/hooks/x", "sub/.git/config", "sub/.GIT/x"],
+)
 def test_local_protected(config, path):
-    """The server's config file, the token file and the project's .git directory are
-    never allowed, even below local_paths. The config fixture puts the token file at
-    "token" in the working directory."""
+    """The server's config file, the token file and every .git directory, even one
+    that doesn't exist, are never allowed, even below local_paths. The config fixture
+    puts the token file at "token" in the working directory."""
     config('local_paths = ["."]\n[lumi]\n')
     with pytest.raises(ToolError, match="is protected"):
         load_config().checked_local_path(path)

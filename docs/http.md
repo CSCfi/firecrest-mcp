@@ -38,9 +38,9 @@ With `--config`, the server ignores `.firecrest-mcp.toml` in the project. Relati
 
 ## Starting the container
 
-The upload, download and submit tools use paths outside the container. Mount the
-project into the container at the same path, so that a path the agent gives the server
-means the same file on both sides.
+The upload, download, push, pull and submit tools use paths outside the container.
+Mount the project into the container at the same path, so that a path the agent gives
+the server means the same file on both sides.
 
 The server listens only on `127.0.0.1` and doesn't ask for a password or key. Any
 process on the workstation can connect to the port and use the tools with your token,

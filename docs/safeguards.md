@@ -22,7 +22,7 @@ The server offers only a subset of the pyfirecrest v2 client as tools:
 |---|---|
 | Status | `systems`, `partitions`, `reservations`, `userinfo` |
 | Files | `list_files`, `read_file`, `checksum`, `stat`, `chmod`, `chgrp`, `symlink`, `mkdir`, `mv`, `cp`, `rm`, `compress`, `extract` |
-| Transfer | `upload`, `download` |
+| Transfer | `upload`, `download`, `push`, `pull` |
 | Jobs | `submit`, `job_info`, `job_metadata`, `cancel_job`, `attach_to_job` |
 
 The tools leave out these parts of the client:
@@ -73,10 +73,16 @@ repository or add a hook that git runs. The server refuses these paths even if
 - the config file `.firecrest-mcp.toml`, and the file that `--config` names if it is
   given,
 - the token file,
-- `.git/` in the project directory.
+- every directory named `.git`, in upper or lower case and at any depth, which covers
+  nested repositories and submodules, even if the directory doesn't exist yet.
 
 It also refuses a hard link to one of them and, on a file system that ignores case,
 another spelling of one that exists.
+
+`push` leaves these paths, and symbolic links, out of the directory it uploads. `pull`
+leaves them out of the directory it downloads into, and never overwrites a file that
+already exists on the workstation. It also leaves out a symbolic link that points
+outside the directory, and a file that is hard-linked to a file it left out.
 
 ## System names and job IDs
 
@@ -103,6 +109,8 @@ All file, transfer and job tools that take a path on the cluster check it:
 - `symlink` checks both the path of the new link and the path it points to. `upload`
   checks the target directory joined with the file name, and refuses a file name that
   is empty or contains `/`.
+- `pull` also checks the path of its temporary archive, which it writes next to the
+  remote directory, so the directory's parent must be allowed too.
 
 The server doesn't resolve symlinks on the cluster, so a link inside `remote_paths` can
 lead outside it.
@@ -111,7 +119,7 @@ lead outside it.
 
 | Argument | Tools | List |
 |---|---|---|
-| Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `submit` | `accounts` |
+| Account | `mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `push`, `pull`, `submit` | `accounts` |
 | The job's account | `job_metadata`, `cancel_job`, `attach_to_job` | `accounts` |
 | Partition, reservation | `submit` | `partitions`, `reservations` |
 | Group | `chgrp` | `groups` |
@@ -121,9 +129,9 @@ allows such a value if every item in it is listed. If `default_account` isn't in
 `accounts` or `default_partition` isn't in `partitions`, the config is invalid and every
 tool that reads it fails.
 
-`mv`, `cp`, `rm`, `compress`, `extract`, `upload` and `download` may start a transfer
-job, so they always pass an account, even when no job runs. If the agent gives none,
-they use `default_account`, and fail if that is not set.
+`mv`, `cp`, `rm`, `compress`, `extract`, `upload`, `download`, `push` and `pull` may
+start a transfer job, so they always pass an account, even when no job runs. If the
+agent gives none, they use `default_account`, and fail if that is not set.
 
 ## Jobs
 

@@ -131,11 +131,19 @@ The `show_config` tool shows the agent the parts of the config that its server a
 `local_paths` and the cluster's table, with every key. It fails, like the other tools,
 when the config is missing or invalid.
 
-The file tools for copying, moving, deleting, compressing, extracting, uploading and
-downloading need an account, because they may run a transfer job, a Slurm job that
-FirecREST starts for large or slow file operations. The account is required even if no
-transfer job runs. The agent can name the account when it calls the tool, or you can set
-`default_account` in the config so that it doesn't have to.
+The file tools for copying, moving, deleting, compressing, extracting, uploading,
+downloading, pushing and pulling need an account, because they may run a transfer job, a
+Slurm job that FirecREST starts for large or slow file operations. The account is
+required even if no transfer job runs. The agent can name the account when it calls the
+tool, or you can set `default_account` in the config so that it doesn't have to.
+
+The `push` and `pull` tools copy a whole directory between `local_paths` and
+`remote_paths` through a temporary archive. `pull` writes its archive next to the remote
+directory, so that directory's parent must be in `remote_paths` too. `pull` leaves
+existing local files unchanged, but `push` overwrites remote files of the same name.
+`push` leaves out symbolic links, and `pull` leaves out those that point outside the
+directory. Both tools leave out protected local paths and return what they copied and
+what they skipped.
 
 The `groups` key lists the groups that the `chgrp` tool may set on a file. This lets the
 agent share a file you moved into a project directory with the project's members.
@@ -143,10 +151,10 @@ agent share a file you moved into a project directory with the project's members
 ### Risks
 
 **Don't list your home directory or other places with credentials, such as `~/.ssh`, in
-`local_paths`.** The server protects only its own config file, the token file and the
-project's `.git/`. It can't know where else you keep secrets or which files run code,
-so the agent can send anything else in `local_paths` to the cluster and overwrite it
-with `download`.
+`local_paths`.** The server protects only its own config file, the token file and
+every `.git` directory. It can't know where else you keep secrets or which files run
+code, so the agent can send anything else in `local_paths` to the cluster and overwrite
+it with `download`.
 
 **The `submit` tool doesn't check the job script.** Its commands run with all of your
 permissions, including outside `remote_paths`.

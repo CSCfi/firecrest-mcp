@@ -1,7 +1,14 @@
 """Tools for files on the system, and for uploading and downloading them."""
 
+import contextlib
+import os
+import pathlib
 import posixpath
 import re
+import tarfile
+import tempfile
+import uuid
+from collections.abc import Generator
 from stat import S_ISDIR
 from typing import Annotated
 
@@ -9,7 +16,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.tools import tool
 from firecrest.v2 import Firecrest
 
-from firecrest_mcp.config import load_config
+from firecrest_mcp.config import is_protected_local_path, load_config
 from firecrest_mcp.tools.params import (
     Blocking,
     Compression,
@@ -18,6 +25,56 @@ from firecrest_mcp.tools.params import (
     Timeout,
     TransferAccount,
 )
+
+
+def contents_filter(source_path: str, pulled: list[str], skipped: list[str]):
+    """Return a tarfile extraction filter for an archive that FirecREST's compress
+    made of source_path. Its entries start with the directory's name, which the
+    filter removes, so the contents are extracted without the directory itself. An
+    entry whose path is protected or already exists in the destination is left out,
+    so local files are never overwritten, and its path is added to skipped. The
+    other entries are checked with tarfile's "data" filter, and their paths are added
+    to pulled."""
+    top = posixpath.basename(posixpath.normpath(source_path))
+    prefix = top + "/"
+
+    def strip_top(member: tarfile.TarInfo, dest: str) -> tarfile.TarInfo | None:
+        if member.name.rstrip("/") == top:
+            return None
+        member = member.replace(name=member.name.removeprefix(prefix), deep=False)
+        # A hard link's target is another entry of the archive.
+        if member.islnk():
+            member = member.replace(
+                linkname=member.linkname.removeprefix(prefix), deep=False
+            )
+            # Tar extraction goes in order real files then links
+            # so we can check if the link target is in pulled
+            # to see if it is safe to pull the link.
+            if member.linkname not in pulled:
+                skipped.append(member.name)
+                return None
+        local = os.path.join(dest, member.name)
+        # The destination being allowed doesn't make everything in it allowed: a
+        # new file in .git, such as a hook, would run commands.
+        if is_protected_local_path(local):
+            skipped.append(member.name)
+            return None
+        # lexists, as tarfile would write a file through a dangling symbolic link.
+        if os.path.lexists(local):
+            # An existing directory is no conflict: the entries in it are checked
+            # on their own.
+            if not (member.isdir() and os.path.isdir(local)):
+                skipped.append(member.name)
+            return None
+        try:
+            member = tarfile.data_filter(member, dest)
+        except tarfile.FilterError:
+            skipped.append(member.name)
+            return None
+        pulled.append(member.name)
+        return member
+
+    return strip_top
 
 
 class FirecrestFilesystemToolsMixin:
@@ -35,6 +92,22 @@ class FirecrestFilesystemToolsMixin:
                 limit = system["dataOperation"]["max_ops_file_size"]
                 self.client.MAX_DIRECT_UPLOAD_SIZE = limit
                 return
+
+    @contextlib.contextmanager
+    def _remote_temp_file(
+        self, system_name: str, path: str, account: str
+    ) -> Generator[None]:
+        """Remove the remote file at path when the block ends, however it ends. A
+        failed step may have left the file partly written or not created it at all,
+        so after a failure an error from the removal is ignored and the step's own
+        error is raised."""
+        try:
+            yield
+        except BaseException:
+            with contextlib.suppress(Exception):
+                self.client.rm(system_name, path=path, account=account)
+            raise
+        self.client.rm(system_name, path=path, account=account)
 
     @tool()
     def list_files(
@@ -394,3 +467,153 @@ class FirecrestFilesystemToolsMixin:
         # Only the job. The transfer directives hold a signed URL, which nothing here
         # uses.
         return transfer.transfer_data["transferJob"]
+
+    @tool()
+    def pull(
+        self,
+        system_name: SystemName,
+        source_path: Annotated[
+            str,
+            "the absolute path of the remote directory to download; the temporary"
+            " archive is written into its parent directory, so that must be writable",
+        ],
+        target_path: Annotated[
+            str,
+            "the local directory to save the contents to, absolute or relative to the"
+            " server's working directory; it is created if it doesn't exist",
+        ],
+        account: TransferAccount = None,
+    ) -> dict[str, list[str]]:
+        """Download the contents of a remote directory into a local directory. Paths
+        that already exist locally are left unchanged, and protected local paths,
+        such as .git or the config file, are left out. Returns the downloaded paths
+        under "pulled" and the paths left unchanged under "skipped", both relative to
+        target_path.
+        """
+        config = load_config()
+        real_target_path = config.checked_local_path(target_path)
+        # An archive inside source_path would be compressed into itself, so it is
+        # written next to source_path, which must be allowed too.
+        name = f".fc_pull_{uuid.uuid4()}.tar.gz"
+        parent = posixpath.dirname(posixpath.normpath(source_path))
+        arch_remote = posixpath.join(parent, name)
+        account = config.checked_transfer(account, source_path, arch_remote)
+        if os.path.exists(real_target_path) and not os.path.isdir(real_target_path):
+            raise ToolError(f"Local path {target_path!r} is not a directory.")
+        source_stat = self.client.stat(system_name, path=source_path, dereference=True)
+        if not S_ISDIR(source_stat["mode"]):
+            raise ToolError(f"Remote path {source_path!r} is not a directory.")
+        self._use_direct_transfer_limit(system_name)
+
+        pulled: list[str] = []
+        skipped: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            arch_local = pathlib.Path(tmp, name)
+            with self._remote_temp_file(system_name, arch_remote, account):
+                self.client.compress(
+                    system_name,
+                    source_path=source_path,
+                    target_path=arch_remote,
+                    dereference=False,
+                    compression="gzip",
+                    account=account,
+                    blocking=True,
+                )
+                self.client.download(
+                    system_name,
+                    source_path=arch_remote,
+                    target_path=str(arch_local),
+                    account=account,
+                    blocking=True,
+                )
+            # An empty directory's archive has no entry left to extract, which
+            # would create target_path.
+            os.makedirs(real_target_path, exist_ok=True)
+            with tarfile.open(arch_local) as tar:
+                tar.extractall(
+                    real_target_path,
+                    filter=contents_filter(source_path, pulled, skipped),
+                )
+        return {"pulled": sorted(pulled), "skipped": sorted(skipped)}
+
+    @tool()
+    def push(
+        self,
+        system_name: SystemName,
+        source_path: Annotated[
+            str,
+            "the local directory to upload, absolute or relative to the server's"
+            " working directory",
+        ],
+        target_path: Annotated[
+            str,
+            "the absolute path of the remote directory to upload into; the temporary"
+            " archive is written into it, so it must be writable",
+        ],
+        account: TransferAccount = None,
+    ) -> dict[str, list[str]]:
+        """Upload the contents of a local directory into a remote directory, which is
+        created if it doesn't exist. Only regular files and directories are uploaded:
+        symbolic links and special files are left out, and so are protected local
+        paths, such as .git or the config file. Returns the uploaded paths under
+        "uploaded" and the paths that were left out under "skipped", both relative to
+        target_path. Overwrites files of the same name in the target.
+        """
+        config = load_config()
+        root = config.checked_local_path(source_path)
+        account = config.checked_transfer(account, target_path)
+
+        if not root.is_dir():
+            raise ToolError(f"Local path {source_path!r} is not a directory.")
+        added = []
+        skipped = []
+
+        def keep(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            # Links are added if the link target is added.
+            if info.islnk():
+                if info.linkname in added:
+                    added.append(info.name)
+                    return info
+                skipped.append(info.name)
+                return None
+            # Symbolic links and special files are dropped rather than followed.
+            if not (info.isfile() or info.isdir()):
+                skipped.append(info.name)
+                return None
+            # source_path being allowed doesn't make everything in it allowed: it
+            # may contain a protected path, such as .git or the token file. Those
+            # are left out unread, and a directory's contents with it.
+            if is_protected_local_path(root / info.name):
+                skipped.append(info.name)
+                return None
+            added.append(info.name)
+            return info
+
+        name = f".fc_push_{uuid.uuid4()}.tar.gz"
+        arch_remote = posixpath.join(target_path, name)
+        self._use_direct_transfer_limit(system_name)
+        with tempfile.TemporaryDirectory() as tmp:
+            arch_local = pathlib.Path(tmp, name)
+            with tarfile.open(arch_local, "w:gz") as tar:
+                for child in sorted(root.iterdir()):
+                    tar.add(child, arcname=child.name, filter=keep)
+
+            self.client.mkdir(system_name, path=target_path, create_parents=True)
+            with self._remote_temp_file(system_name, arch_remote, account):
+                self.client.upload(
+                    system_name,
+                    local_file=arch_local,
+                    directory=target_path,
+                    filename=name,
+                    account=account,
+                    blocking=True,
+                )
+                self.client.extract(
+                    system_name,
+                    source_path=arch_remote,
+                    target_path=target_path,
+                    compression="gzip",
+                    account=account,
+                    blocking=True,
+                )
+        return {"uploaded": added, "skipped": skipped}
