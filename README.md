@@ -46,6 +46,8 @@ icacls $HOME\.firecrest-token /inheritance:r /grant:r "${env:USERNAME}:F"
 notepad $HOME\.firecrest-token   # paste the token and save
 ```
 
+The server hasn't been tested on Windows beyond basic use.
+
 Each local project you use with FirecREST gets its own config file,
 `.firecrest-mcp.toml`, which limits what the agent working in that project can do on the
 clusters. Download the example config into the project directory:
